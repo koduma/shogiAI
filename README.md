@@ -1,3 +1,6 @@
+<img width="1917" height="1028" alt="shogiAI" src="https://github.com/user-attachments/assets/f321328e-3441-4f3b-b055-62244f09fa99" />
+
+
 # ShogiAI
 
 C++17 で実装された USI プロトコル対応の将棋エンジンおよび勝率定跡システムです。評価関数部には [やねうらおのFANBOX「つようら王11mini/microを無料公開」](https://yaneurao.fanbox.cc/posts/12761272)（[公式サイト解説記事](https://yaneuraou.yaneu.com/2026/10/14/tsuyou-11-mini-micro-released-under-mit-license/)）で MIT License 公開された **つようら王11mini**（`SFNN_ka2_4096_8_64_progress8`: `nn.bin` + `progress.bin`）アーキテクチャを採用し、[やねうら王 (YaneuraOu)](https://github.com/yaneurao/YaneuraOu) 準拠の Lazy SMP 並列探索部および **水匠5・やねうら王へそのままexe差し替え可能な勝率定跡生成・運用システム**を備えています。
