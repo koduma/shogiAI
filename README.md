@@ -12,7 +12,7 @@ C++17 で実装された USI プロトコル対応の将棋エンジンおよび
 | **盤面・合法手生成部（完全ビットボード）** | [やねうら王](https://github.com/yaneurao/YaneuraOu) 流の 128-bit `Bitboard`（SSE2/SSE4.1/BMI1/BMI2 PEXT対応）、L1/L2常駐型飛角香スライダー利きテーブル（内側63マス集約 `mid63`）、王手駒 `checkers_` 差分管理、遅延ピン・空き王手ブロッカー一括計算（`slider_blockers`）、`do_move` 不要の合法手・王手回避生成、O(1)二歩マスク、4サイクル王手判定、X-ray対応ビットボード `see_ge`、ターゲットマスク型高速1手詰め `find_mate_1ply`（`perft(5)` 約2.03億nps） |
 | **評価関数 (`nn.bin` + `progress.bin`)** | [YaneuraOu `evaluate_nnue.cpp`](https://github.com/yaneurao/YaneuraOu/blob/master/source/eval/nnue/evaluate_nnue.cpp) 互換の `SFNNWithoutPsqt` (`Features=K-A2(Friend)[1791->4096x2],Network=SFNN-4096{LayerStack=8}`, `COMPRESSED_LEB128` 展開対応, 最適 `FV_SCALE=24`)、`progress.bin`（`81×1548` 倍精度KPロジスティック回帰・Q16固定小数点）による8段階 LayerStack 選択、玉プレーン事前畳み込み＋Plyインデックス型アキュムレータスタック（ルートシード付き）による全合法手1〜2要素差分更新、`fc0` 32Bインターリーブ＋4倍アンロール AVX2 / SSE2 SIMD ベクトル化、スレッド独立 `EvalHash` キャッシュ |
 | **並列探索・`nodelimit`** | SplitMix64 XOR ロックフリー 4-way クラスタ置換表、Lazy SMP マルチスレッド並列探索（`Threads`）、全スレッド合算ノード数を厳密制限するアトミック `nodelimit`、段階的 `MovePicker`、SEE、1手詰め判定、Singular Extension、IIR・RFP・NMP・LMP・LMR |
-| **勝率定跡生成部 (`winrate_book_gen`)** | 平手初形から最大200手までビームサーチを実行。先手視点評価値 `+600` 以上は `(hash, 1.0)`・`-600` 以下は `(hash, 0.0)` を記録して枝刈りし、`-600〜+600` は1局10秒以内の自己対局100局で先手勝率を記録して分岐、次世代ノード選択では `winrate_book.db` 未登録ノードを最優先し、次に先手視点評価値（先手番＝降順ソート、後手番＝昇順ソート）でビーム幅以下に絞って1手ごとに `winrate_book.db` をアトミック更新（複数回実行・`--runs <R>` 対応） |
+| **勝率定跡生成部 (`winrate_book_gen`)** | 先手番・後手番の両レパートリーを単一DAG（Zobrist合流共有・`BOOK_REP_SENTE` / `BOOK_REP_GOTE` マスク付き）で同時構築する **実現確率対数コスト優先（Best-First `-ln P`）定跡生成エンジン**。自手番は最善1〜2手（`--my-width`）に絞って深さを伸ばし、相手手番は親局面ごとの最善手からの評価値差（`--opp-margin`）で自然な応手6〜10通り（`--opp-width`）を漏れなく網羅。水匠5等のネイティブ `MultiPV` 高速一括評価および2段階スクリーニング、経験ベイズ縮小推定（`--eval-prior`）、既存 `winrate_book.db` の自己対局勝率キャッシュ救済（`.cache`）、定跡カバー率診断（`--stats`）に対応 |
 | **勝率定跡運用部 (`winrate_book_player`)** | ShogiGUI に1つ登録するだけで動作する USI プロキシエンジン。定跡内は `winrate_book.db` を DAG minimax 探索して勝率表示＋即時着手し、定跡外では `shogi_engine.exe` や **水匠5（やねうら王）** へ透過的に指し継ぎ |
 | **水匠5 / やねうら王 差し替え自動適応** | 起動時の `usi` 応答から子エンジンの対応オプションを自動判別し、水匠5の内蔵定跡（`USI_OwnBook=false`, `BookMoves=0`, `BookFile=no_book`）自動抑止、ローカルパイプ生成時の `NetworkDelay=0` / `MinimumThinkingTime=1` 自動最適化、`nodelimit` ⇔ `NodesLimit` 自動変換、入玉宣言勝ち（`bestmove win`）および同フォルダ `.exe` 自動検出に対応 |
 
@@ -51,17 +51,21 @@ cmake --build build -j
 2. **同フォルダ配置（リネームすら不要）**: `shogi_engine.exe` を消して、同じフォルダに水匠5の `.exe`（例: `YaneuraOu-by-gcc.exe`）と水匠5の `eval` フォルダを置く（自動検出されます）
 3. **別フォルダ直接指定**: 水匠5フォルダは一切触らず、`winrate_book_gen.exe --engine "C:\...\YaneuraOu-by-gcc.exe"` や ShogiGUI の `ChildEnginePath` に水匠5のフルパスを指定する（水匠5側の `book` フォルダ退避や `NetworkDelay` 変更もすべて自動で行われます）
 
-### 2. 勝率定跡DB（`winrate_book.db`）の生成
+### 2. 勝率定跡DB（`winrate_book.db`）の生成（先後両対応・実現確率優先DAG方式）
 
 ```bat
-REM デフォルト（shogi_engine.exe または同フォルダの水匠5を自動検出）
-winrate_book_gen.exe --engine shogi_engine.exe --book winrate_book.db --beam-width 8 --max-ply 200 --games 100 --game-limit-ms 40000 --rollout-nodes 320000 --branch-nodes 12800000 --eval-nodes 12800000 --workers 1 --threads 4 --hash-mb 1024
+REM 先手・後手両対応で実戦出現確率の高い序盤から優先的に 2000 局面構築（既存 winrate_book.db があれば自己対局結果を自動キャッシュ再利用！）
+winrate_book_gen.exe --engine shogi_engine.exe --book winrate_book.db --my-width 1 --opp-width 6 --max-ply 40 --target-nodes 2000 --games 50 --game-limit-ms 4000 --rollout-nodes 25000 --branch-nodes 1280000 --eval-nodes 1280000 --workers 6 --threads 1 --hash-mb 128
 
-REM 別フォルダの水匠5を直接指定する場合
-winrate_book_gen.exe --engine "C:\engines\Suisho5\YaneuraOu-by-gcc.exe" --book winrate_book.db --beam-width 8 --max-ply 200 --games 100 --game-limit-ms 10000
+
+REM 別フォルダの水匠5を直接指定する場合（MultiPV を自動認識して高速一括候補評価を行います）
+winrate_book_gen.exe --engine "C:\engines\Suisho5\YaneuraOu-by-gcc.exe" --book winrate_book.db --target-nodes 8000 --games 100 --game-limit-ms 10000
+
+REM 現在の winrate_book.db の先手PV長・後手対主要初手8戦型ヒット率を診断表示
+winrate_book_gen.exe --stats --book winrate_book.db
 ```
 
-* 平手ルートから最大200手までビームサーチを行い、1手進めるごとに `winrate_book.db`（`0x<16桁Zobristハッシュ>,<先手勝率0.0〜1.0>`）をアトミック更新します（中断後の自動再開対応）。
+* 平手ルートから出現確率の高い順（Best-First `-ln P` 優先度キュー）に先手レパートリー・後手レパートリーの双方を展開し、1バッチごとに `winrate_book.db` と `winrate_book.db.cache` をアトミック保存します（中断後の高速再開および旧DBの勝率データ自動引き継ぎに対応）。
 
 ### 3. ShogiGUI でのエンジン設定方法
 
