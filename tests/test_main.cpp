@@ -1563,6 +1563,61 @@ static void test_beam_selection_unregistered_first_and_turn_sort() {
     }
 }
 
+
+static void test_dual_repertoire_book_expansion_and_calibration() {
+    DualRepertoireConfig cfg;
+    cfg.my_width             = 1;
+    cfg.opp_width            = 6;
+    cfg.my_margin_cp         = 20;
+    cfg.opp_margin_cp        = 85;
+    cfg.eval_prior_weight    = 0.35;
+    cfg.off_rep_leaf_penalty = 0.035;
+
+    // 1. At Ply 0 (startpos, BLACK to move, both Sente & Gote repertoires active at cost 0):
+    //    - Rank 0 (e.g. 7g7f, delta=0): accepted for BOTH Sente (+0.22) and Gote (+0.65)!
+    //    - Rank 1 (e.g. 2g2f, delta=10): accepted for BOTH Sente (ply==0 allows top 2) and Gote!
+    //    - Rank 5 (e.g. 3g3f, delta=45): rejected as Sente's own move, ACCEPTED as opponent move for Gote!
+    {
+        const DualCostStep s0 = compute_dual_repertoire_step(0, BLACK, 0.0, 0.0, 0, 0, cfg);
+        CHECK(s0.accept_sente && s0.accept_gote);
+        CHECK(s0.next_cost_sente < s0.next_cost_gote);
+
+        const DualCostStep s1 = compute_dual_repertoire_step(0, BLACK, 0.0, 0.0, 1, 10, cfg);
+        CHECK(s1.accept_sente && s1.accept_gote);
+
+        const DualCostStep s5 = compute_dual_repertoire_step(0, BLACK, 0.0, 0.0, 5, 45, cfg);
+        CHECK(!s5.accept_sente && s5.accept_gote);
+    }
+
+    // 2. At Ply 1 (after 7g7f, WHITE to move, both Sente & Gote active):
+    //    - Rank 0 (8c8d, delta=0) & Rank 1 (3c3d, delta=8): accepted for BOTH Sente (opp reply) & Gote (own move)!
+    //    - Gote's own move step (+0.22) prioritizes immediate Ply-2 Sente reply expansion!
+    {
+        const DualCostStep g0 = compute_dual_repertoire_step(1, WHITE, 0.22, 0.65, 0, 0, cfg);
+        CHECK(g0.accept_sente && g0.accept_gote);
+        CHECK(std::abs(g0.next_cost_gote - (0.65 + 0.22)) < 1e-9);
+
+        const DualCostStep g4 = compute_dual_repertoire_step(1, WHITE, 0.22, 0.65, 4, 55, cfg);
+        CHECK(g4.accept_sente && !g4.accept_gote);
+    }
+
+    // 3. Empirical-Bayes winrate blending & off-repertoire leaf conservatism
+    {
+        // +0 cp -> p_eval = 0.50; noisy selfplay = 0.70 -> blended = 0.65*0.70 + 0.35*0.50 = 0.63
+        const double b = blend_selfplay_and_eval_winrate(0.70, 0, 0.35);
+        CHECK(std::abs(b - 0.63) < 1e-6);
+
+        // Internal nodes (has_book_children=true) and shared nodes (in_sente && in_gote) keep exact bwr
+        CHECK(std::abs(calibrate_book_leaf_winrate(0.54, true,  false, false, true,  0.035) - 0.54) < 1e-9);
+        CHECK(std::abs(calibrate_book_leaf_winrate(0.54, false, false, true,  true,  0.035) - 0.54) < 1e-9);
+
+        // Gote-only leaf (!in_sente && in_gote) reduces Black wr so Sente does not hijack into it
+        CHECK(std::abs(calibrate_book_leaf_winrate(0.54, false, false, false, true,  0.035) - 0.505) < 1e-9);
+        // Sente-only leaf (in_sente && !in_gote) raises Black wr so Gote does not hijack into it
+        CHECK(std::abs(calibrate_book_leaf_winrate(0.46, false, false, true,  false, 0.035) - 0.495) < 1e-9);
+    }
+}
+
 static void test_real_nnue_if_present() {
     if (get_eval_family() != EvalFamily::SFNN_NNUE) return;
     Board b;
@@ -1644,6 +1699,7 @@ int main() {
     test_lazy_smp_multithreaded_search();
     test_winrate_book_db_and_minimax();
     test_beam_selection_unregistered_first_and_turn_sort();
+    test_dual_repertoire_book_expansion_and_calibration();
 
     std::cout << "\n=== Test results: "
               << g_pass << " passed, "
