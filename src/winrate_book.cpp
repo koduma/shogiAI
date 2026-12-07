@@ -31,13 +31,24 @@ bool WinrateBook::contains(uint64_t hash) const {
     return table_.find(hash) != table_.end();
 }
 
+uint8_t WinrateBook::get_repertoire_mask(uint64_t hash) const {
+    const auto it = mask_table_.find(hash);
+    return (it != mask_table_.end()) ? it->second : static_cast<uint8_t>(BOOK_REP_NONE);
+}
+
+bool WinrateBook::contains_for_mask(uint64_t hash, uint8_t req_mask) const {
+    const auto it = mask_table_.find(hash);
+    return (it != mask_table_.end()) && ((it->second & req_mask) != 0);
+}
+
 double WinrateBook::get_black_winrate(uint64_t hash, double fallback) const {
     const auto it = table_.find(hash);
     return (it != table_.end()) ? it->second : fallback;
 }
 
-void WinrateBook::put(uint64_t hash, double black_winrate) {
-    table_[hash] = std::clamp(black_winrate, 0.0, 1.0);
+void WinrateBook::put(uint64_t hash, double black_winrate, uint8_t rep_mask) {
+    table_[hash]      = std::clamp(black_winrate, 0.0, 1.0);
+    mask_table_[hash] = (rep_mask == BOOK_REP_NONE) ? static_cast<uint8_t>(BOOK_REP_BOTH) : rep_mask;
 }
 
 bool WinrateBook::load(const std::string& path, std::string* err_out) {
@@ -48,6 +59,7 @@ bool WinrateBook::load(const std::string& path, std::string* err_out) {
     }
 
     table_.clear();
+    mask_table_.clear();
     std::string line;
     size_t line_no = 0;
     while (std::getline(ifs, line)) {
@@ -74,6 +86,10 @@ bool WinrateBook::load(const std::string& path, std::string* err_out) {
         std::string h_tok;
         double wr = 0.5;
         if (!(iss >> h_tok >> wr)) continue;
+        int opt_mask = static_cast<int>(BOOK_REP_BOTH);
+        if (iss >> opt_mask) {
+            if (opt_mask < 1 || opt_mask > 3) opt_mask = static_cast<int>(BOOK_REP_BOTH);
+        }
 
         try {
             uint64_t h = 0;
@@ -82,7 +98,8 @@ bool WinrateBook::load(const std::string& path, std::string* err_out) {
             } else {
                 h = std::stoull(h_tok, nullptr, 0);
             }
-            table_[h] = std::clamp(wr, 0.0, 1.0);
+            table_[h]      = std::clamp(wr, 0.0, 1.0);
+            mask_table_[h] = static_cast<uint8_t>(opt_mask);
         } catch (...) {
             if (err_out) {
                 std::ostringstream oss;
@@ -112,7 +129,12 @@ bool WinrateBook::save_atomic(const std::string& path, std::string* err_out) con
         for (const auto& kv : sorted_rows) {
             std::ostringstream hs;
             hs << "0x" << std::hex << std::setw(16) << std::setfill('0') << kv.first;
-            ofs << hs.str() << "," << kv.second << "\n";
+            const uint8_t m = get_repertoire_mask(kv.first);
+            if (m != BOOK_REP_BOTH && m != BOOK_REP_NONE) {
+                ofs << hs.str() << "," << kv.second << "," << static_cast<int>(m) << "\n";
+            } else {
+                ofs << hs.str() << "," << kv.second << "\n";
+            }
         }
         ofs.flush();
         if (!ofs.good()) {
@@ -175,10 +197,11 @@ struct MemoVal {
 
 struct MinimaxCtx {
     const WinrateBook& book;
+    uint8_t            req_mask      = BOOK_REP_BOTH;
     uint64_t           visited_nodes = 0;
     std::vector<uint64_t> path_stack{};
     std::unordered_map<MemoKey, MemoVal, MemoKeyHash> exact_memo{};
-    explicit MinimaxCtx(const WinrateBook& b) : book(b) {}
+    MinimaxCtx(const WinrateBook& b, uint8_t m) : book(b), req_mask(m) {}
 };
 
 // Minimax with DAG memoization & cycle protection over `book`
@@ -224,7 +247,7 @@ MemoVal book_minimax_rec(MinimaxCtx& ctx, Board& board, int rem_depth) {
         const Move m = legal[i];
         board.do_move(m, false);
         const uint64_t ch = board.hash();
-        if (ctx.book.contains(ch)) {
+        if (ctx.book.contains_for_mask(ch, ctx.req_mask)) {
             book_children.push_back({m, ctx.book.get_black_winrate(ch, 0.5)});
         }
         board.undo_move(m);
@@ -317,16 +340,28 @@ BookMinimaxResult WinrateBook::search_minimax(Board& board,
     res.node_black_wr = get_black_winrate(root_hash, 0.5);
 
     const int clamped_depth = std::clamp(max_depth, 1, 256);
-    MinimaxCtx ctx(*this);
+    const Color stm = board.side_to_move();
+    const uint8_t preferred_mask = (stm == BLACK) ? BOOK_REP_SENTE : BOOK_REP_GOTE;
+    const uint8_t active_mask = contains_for_mask(root_hash, preferred_mask)
+        ? preferred_mask
+        : static_cast<uint8_t>(BOOK_REP_BOTH);
+
+    MinimaxCtx ctx(*this, active_mask);
     MemoVal mv = book_minimax_rec(ctx, board, clamped_depth);
-    res.visited_nodes = ctx.visited_nodes;
+    // If preferred mask had 0 continuations (e.g. transposed into other repertoire), try any book continuation!
+    if (mv.pv.empty() && active_mask != BOOK_REP_BOTH) {
+        MinimaxCtx fallback_ctx(*this, BOOK_REP_BOTH);
+        mv = book_minimax_rec(fallback_ctx, board, clamped_depth);
+        res.visited_nodes = ctx.visited_nodes + fallback_ctx.visited_nodes;
+    } else {
+        res.visited_nodes = ctx.visited_nodes;
+    }
 
     if (mv.pv.empty()) {
         // Current hash is a leaf in `winrate_book.db` with 0 children in DB -> hand off to engine!
         return res;
     }
 
-    const Color  stm          = board.side_to_move();
     const double root_stm_wr  = (stm == BLACK) ? res.node_black_wr : (1.0 - res.node_black_wr);
     const double child_stm_wr = (stm == BLACK) ? mv.black_wr       : (1.0 - mv.black_wr);
 
