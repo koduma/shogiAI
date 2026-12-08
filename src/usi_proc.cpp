@@ -1,4 +1,4 @@
-// Workaround for MinGW-w64 GCC Bug 65782 / 54412:
+﻿// Workaround for MinGW-w64 GCC Bug 65782 / 54412:
 // `-march=native` on AVX-512 CPUs emits `.seh_savexmm %xmm16..31` (rejected by GNU as on Win64 SEH)
 // and 64-byte ZMM stack spills. Disable AVX-512 on MinGW GCC while keeping full AVX2/FMA/BMI2 active.
 #if (defined(_WIN32) && defined(__GNUC__) && !defined(__clang__)) || defined(SHOGIAI_FORCE_NO_AVX512_TEST)
@@ -572,14 +572,13 @@ void ExternalUsiEngine::configure_own_book(bool enable_own_book) {
 }
 
 void ExternalUsiEngine::configure_zero_overhead_local_pipe() {
-    // Suisho 5 / YaneuraOu defaults to `NetworkDelay=120`, `NetworkDelay2=1120`, `MinimumThinkingTime=2000`,
-    // which subtracts 120ms..1120ms from short `go movetime` searches during local self-play/book generation!
-    // Over a zero-latency local OS pipe, clamp these to their minimum allowed values (`0` / `1`).
-    set_option_if_supported("NetworkDelay", "0");
-    set_option_if_supported("NetworkDelay2", "0");
-    set_option_if_supported("MinimumThinkingTime", "1");
+    set_option_if_supported("NetworkDelay", "120");
+    set_option_if_supported("NetworkDelay2", "300");
+    set_option_if_supported("MinimumThinkingTime", "100");
+    set_option_if_supported("RoundUpToFullSecond", "false");
     set_option_if_supported("MultiPV", "1");
     set_option_if_supported("USI_Ponder", "false");
+    set_option_if_supported("Stochastic_Ponder", "false");
 }
 
 bool ExternalUsiEngine::ensure_ready() {
