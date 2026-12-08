@@ -1515,107 +1515,88 @@ static void test_winrate_book_db_and_minimax() {
 }
 
 
-static void test_beam_selection_unregistered_first_and_turn_sort() {
-    struct Cand {
-        bool     unreg;
-        int      black_eval;
-        uint64_t hash;
-    };
+static void test_greedy_diverse_move_selection() {
+    const Move m_2g2f = usi_to_move("2g2f");
+    const Move m_7g7f = usi_to_move("7g7f");
+    const Move m_6i7h = usi_to_move("6i7h");
+    const Move m_9h9f = usi_to_move("9h9f"); // blunder outside margin
 
-    // 1. Black's turn (`BLACK`): unregistered strictly first, then DESCENDING `black_eval`!
+    GreedyDiversityConfig cfg;
+    cfg.max_candidates    = 5;
+    cfg.opening_margin_cp = 30;
+    cfg.midgame_margin_cp = 18;
+    cfg.opening_plies     = 20;
+    cfg.novelty_bonus_cp  = 24.0;
+    cfg.softmax_temp_cp   = 12.0;
+
+    // 1. Hard strength gate: blunder (`-120 cp`) is NEVER picked across 200 random seeds,
+    //    while multiple near-best moves (`2g2f`, `7g7f`, `6i7h` within 30cp) ARE diversified!
     {
-        std::vector<Cand> v = {
-            {false, +500, 10}, // already registered in DB despite huge +500 eval -> must come AFTER unregistered!
-            {true,   -40, 20}, // unregistered (-40)
-            {true,  +120, 30}, // unregistered (+120) -> must be #1!
-            {false, +200, 40}, // registered (+200) -> #4
-            {true,   +35, 50}, // unregistered (+35) -> #2!
+        std::vector<GreedyCandidateMove> cands = {
+            {m_2g2f, 0x1111ULL, 80, 0},
+            {m_7g7f, 0x2222ULL, 74, 0},
+            {m_6i7h, 0x3333ULL, 58, 0},
+            {m_9h9f, 0x4444ULL, -40, 0} // 120cp worse -> strictly excluded!
         };
-        std::sort(v.begin(), v.end(), [](const Cand& a, const Cand& b) {
-            return beam_candidate_better(BLACK, a.unreg, a.black_eval, a.hash,
-                                                b.unreg, b.black_eval, b.hash);
-        });
-        CHECK(v[0].unreg && v[0].black_eval == +120);
-        CHECK(v[1].unreg && v[1].black_eval ==  +35);
-        CHECK(v[2].unreg && v[2].black_eval ==  -40);
-        CHECK(!v[3].unreg && v[3].black_eval == +500);
-        CHECK(!v[4].unreg && v[4].black_eval == +200);
+        int cnt_2g2f = 0, cnt_7g7f = 0, cnt_6i7h = 0, cnt_blunder = 0;
+        for (uint64_t seed = 1; seed <= 200; ++seed) {
+            const Move picked = select_diverse_greedy_move(cands, 0, cfg, seed * 0x9E3779B97F4A7C15ULL);
+            if (picked == m_2g2f)      ++cnt_2g2f;
+            else if (picked == m_7g7f) ++cnt_7g7f;
+            else if (picked == m_6i7h) ++cnt_6i7h;
+            else if (picked == m_9h9f) ++cnt_blunder;
+        }
+        CHECK_EQ(cnt_blunder, 0);
+        CHECK(cnt_2g2f > 0);
+        CHECK(cnt_7g7f > 0);
+        CHECK(cnt_6i7h > 0);
     }
 
-    // 2. White's turn (`WHITE`): unregistered strictly first, then ASCENDING `black_eval`!
+    // 2. Novelty preference: when `2g2f` (+80cp) was already visited many times (`visits=15`)
+    //    and `7g7f` (+72cp, only 8cp weaker) is unvisited (`visits=0`), deterministic argmax (`temp=0`)
+    //    picks the unvisited near-best branch `7g7f`!
     {
-        std::vector<Cand> v = {
-            {false, -500, 10}, // already registered in DB despite -500 eval -> must come AFTER unregistered!
-            {true,   +60, 20}, // unregistered (+60) -> #3
-            {true,  -150, 30}, // unregistered (-150) -> must be #1!
-            {false, -100, 40}, // registered (-100) -> #5
-            {true,   -20, 50}, // unregistered (-20) -> #2!
+        GreedyDiversityConfig det_cfg = cfg;
+        det_cfg.softmax_temp_cp = 0.0;
+        std::vector<GreedyCandidateMove> cands = {
+            {m_2g2f, 0x1111ULL, 80, 15}, // adj = 0 + 24/sqrt(16) = +6.0
+            {m_7g7f, 0x2222ULL, 72, 0},  // adj = -8 + 24/sqrt(1) = +16.0 -> wins!
+            {m_9h9f, 0x4444ULL, -40, 0}  // excluded by margin gate
         };
-        std::sort(v.begin(), v.end(), [](const Cand& a, const Cand& b) {
-            return beam_candidate_better(WHITE, a.unreg, a.black_eval, a.hash,
-                                                b.unreg, b.black_eval, b.hash);
-        });
-        CHECK(v[0].unreg && v[0].black_eval == -150);
-        CHECK(v[1].unreg && v[1].black_eval ==  -20);
-        CHECK(v[2].unreg && v[2].black_eval ==  +60);
-        CHECK(!v[3].unreg && v[3].black_eval == -500);
-        CHECK(!v[4].unreg && v[4].black_eval == -100);
+        CHECK_EQ(select_diverse_greedy_move(cands, 0, det_cfg, 42), m_7g7f);
+    }
+
+    // 3. Tactical sole-move safety: when #2 move drops by 45cp > midgame_margin_cp (18cp) at ply 24,
+    //    ONLY #1 move is selected!
+    {
+        std::vector<GreedyCandidateMove> cands = {
+            {m_2g2f, 0x1111ULL, 110, 10},
+            {m_7g7f, 0x2222ULL, 65, 0} // drop 45cp > 18cp
+        };
+        for (uint64_t seed = 1; seed <= 30; ++seed) {
+            CHECK_EQ(select_diverse_greedy_move(cands, 24, cfg, seed), m_2g2f);
+        }
     }
 }
 
+static void test_winrate_book_merge_and_append_format() {
+    WinrateBook book;
+    const uint64_t h1 = 0x123456789ABCDEF0ULL;
+    book.put(h1, 0.60, 50);
+    // Merging another 50 games with 0.40 winrate yields exact 0.50 average over 100 samples
+    const double merged = book.merge_selfplay_result(h1, 0.40, 50);
+    CHECK(std::abs(merged - 0.50) < 1e-9);
+    CHECK_EQ(book.get_sample_count(h1), 100u);
 
-static void test_dual_repertoire_book_expansion_and_calibration() {
-    DualRepertoireConfig cfg;
-    cfg.my_width             = 1;
-    cfg.opp_width            = 6;
-    cfg.my_margin_cp         = 20;
-    cfg.opp_margin_cp        = 85;
-    cfg.eval_prior_weight    = 0.35;
-    cfg.off_rep_leaf_penalty = 0.035;
-
-    // 1. At Ply 0 (startpos, BLACK to move, both Sente & Gote repertoires active at cost 0):
-    //    - Rank 0 (e.g. 7g7f, delta=0): accepted for BOTH Sente (+0.22) and Gote (+0.65)!
-    //    - Rank 1 (e.g. 2g2f, delta=10): accepted for BOTH Sente (ply==0 allows top 2) and Gote!
-    //    - Rank 5 (e.g. 3g3f, delta=45): rejected as Sente's own move, ACCEPTED as opponent move for Gote!
-    {
-        const DualCostStep s0 = compute_dual_repertoire_step(0, BLACK, 0.0, 0.0, 0, 0, cfg);
-        CHECK(s0.accept_sente && s0.accept_gote);
-        CHECK(s0.next_cost_sente < s0.next_cost_gote);
-
-        const DualCostStep s1 = compute_dual_repertoire_step(0, BLACK, 0.0, 0.0, 1, 10, cfg);
-        CHECK(s1.accept_sente && s1.accept_gote);
-
-        const DualCostStep s5 = compute_dual_repertoire_step(0, BLACK, 0.0, 0.0, 5, 45, cfg);
-        CHECK(!s5.accept_sente && s5.accept_gote);
-    }
-
-    // 2. At Ply 1 (after 7g7f, WHITE to move, both Sente & Gote active):
-    //    - Rank 0 (8c8d, delta=0) & Rank 1 (3c3d, delta=8): accepted for BOTH Sente (opp reply) & Gote (own move)!
-    //    - Gote's own move step (+0.22) prioritizes immediate Ply-2 Sente reply expansion!
-    {
-        const DualCostStep g0 = compute_dual_repertoire_step(1, WHITE, 0.22, 0.65, 0, 0, cfg);
-        CHECK(g0.accept_sente && g0.accept_gote);
-        CHECK(std::abs(g0.next_cost_gote - (0.65 + 0.22)) < 1e-9);
-
-        const DualCostStep g4 = compute_dual_repertoire_step(1, WHITE, 0.22, 0.65, 4, 55, cfg);
-        CHECK(g4.accept_sente && !g4.accept_gote);
-    }
-
-    // 3. Empirical-Bayes winrate blending & off-repertoire leaf conservatism
-    {
-        // +0 cp -> p_eval = 0.50; noisy selfplay = 0.70 -> blended = 0.65*0.70 + 0.35*0.50 = 0.63
-        const double b = blend_selfplay_and_eval_winrate(0.70, 0, 0.35);
-        CHECK(std::abs(b - 0.63) < 1e-6);
-
-        // Internal nodes (has_book_children=true) and shared nodes (in_sente && in_gote) keep exact bwr
-        CHECK(std::abs(calibrate_book_leaf_winrate(0.54, true,  false, false, true,  0.035) - 0.54) < 1e-9);
-        CHECK(std::abs(calibrate_book_leaf_winrate(0.54, false, false, true,  true,  0.035) - 0.54) < 1e-9);
-
-        // Gote-only leaf (!in_sente && in_gote) reduces Black wr so Sente does not hijack into it
-        CHECK(std::abs(calibrate_book_leaf_winrate(0.54, false, false, false, true,  0.035) - 0.505) < 1e-9);
-        // Sente-only leaf (in_sente && !in_gote) raises Black wr so Gote does not hijack into it
-        CHECK(std::abs(calibrate_book_leaf_winrate(0.46, false, false, true,  false, 0.035) - 0.495) < 1e-9);
-    }
+    const std::string tmp_path = "test_tmp_greedy_book.db";
+    std::remove(tmp_path.c_str());
+    CHECK(WinrateBook::append_record(tmp_path, h1, 0.54));
+    WinrateBook loaded;
+    std::string err;
+    CHECK(loaded.load(tmp_path, &err));
+    CHECK_EQ(loaded.size(), 1u);
+    CHECK(std::abs(loaded.get_black_winrate(h1) - 0.54) < 1e-6);
+    std::remove(tmp_path.c_str());
 }
 
 static void test_real_nnue_if_present() {
@@ -1698,8 +1679,8 @@ int main() {
     test_nodelimit_strict_cap_single_and_multi_thread();
     test_lazy_smp_multithreaded_search();
     test_winrate_book_db_and_minimax();
-    test_beam_selection_unregistered_first_and_turn_sort();
-    test_dual_repertoire_book_expansion_and_calibration();
+    test_greedy_diverse_move_selection();
+    test_winrate_book_merge_and_append_format();
 
     std::cout << "\n=== Test results: "
               << g_pass << " passed, "
