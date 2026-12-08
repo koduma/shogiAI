@@ -68,7 +68,11 @@ int score_candidate_engine_filename(const std::string& fname_orig) {
 #endif
 
     int score = 10;
-    if (f.find("suisho") != std::string::npos || fname_orig.find("水匠") != std::string::npos) score += 100;
+    // Match "suisho", "tsuyoura", or Suisho kanji filename bytes (UTF-8 or Windows CP932)
+    if (f.find("suisho") != std::string::npos ||
+        f.find("tsuyoura") != std::string::npos ||
+        fname_orig.find("\xE6\xB0\xB4\xE5\x8C\xA0") != std::string::npos ||
+        fname_orig.find("\x90\x85\x8F\xBA") != std::string::npos) score += 100;
     if (f.find("yaneura") != std::string::npos)  score += 90;
     if (f.find("fukaura") != std::string::npos)  score += 80;
     if (f.find("kristall") != std::string::npos) score += 75;

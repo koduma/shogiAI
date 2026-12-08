@@ -19,6 +19,7 @@
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <random>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -34,18 +35,35 @@ std::string to_lower_str(std::string s) {
 
 int default_threads_count() {
     const unsigned hw = std::thread::hardware_concurrency();
-    return std::clamp(static_cast<int>(hw > 0 ? hw : 4), 1, 64);
+    return std::clamp(static_cast<int>(hw > 0 ? hw : 4), 1, 4);
+}
+
+int effective_child_threads(int requested_threads, uint64_t nodelimit, bool auto_scale) {
+    const int req = std::clamp(requested_threads, 1, 256);
+    if (!auto_scale || nodelimit == 0) return req;
+    const int max_useful = std::max(1, static_cast<int>(nodelimit / 1600000ULL));
+    return std::clamp(max_useful, 1, req);
+}
+
+uint64_t fresh_game_seed() {
+    const auto now_ns = static_cast<uint64_t>(
+        std::chrono::high_resolution_clock::now().time_since_epoch().count());
+    std::random_device rd;
+    const uint64_t r = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+    const uint64_t s = now_ns ^ (r + 0x9E3779B97F4A7C15ULL);
+    return (s == 0) ? 0xCAFEBABE12345678ULL : s;
 }
 
 } // namespace
 
 // ============================================================
-// `winrate_book_player` — USI Win-Rate Book + External Engine Proxy
-//   Register THIS executable directly in ShogiGUI!
-//   1. If current `board.hash()` is in `winrate_book.db` (with >=1 book move),
-//      performs minimax over `winrate_book.db`, prints the winrate, and plays the best move.
-//   2. Otherwise, delegates `position` + `go` seamlessly to `ChildEnginePath`
-//      (`shogi_engine.exe` OR Suisho 5 / YaneuraOu `.exe` — plug-and-play with zero extra setup!).
+// `winrate_book_player` - USI Win-Rate Book Minimax + Engine Proxy
+//   Register THIS executable directly in ShogiGUI:
+//   1. Computes current `board.hash()`. If present in `winrate_book.db` with
+//      at least one recorded continuation, runs Black-winrate minimax search
+//      and plays the minimax move immediately.
+//   2. If not in `winrate_book.db` (or at a book leaf), delegates seamlessly
+//      to `ChildEnginePath` (`shogi_engine.exe`, Suisho 5, YaneuraOu, etc.).
 // ============================================================
 int main() {
     std::ios::sync_with_stdio(false);
@@ -53,36 +71,55 @@ int main() {
 
     Zobrist::init();
 
-    std::string book_file_opt       = "winrate_book.db";
-    int         book_minimax_depth  = 24;
+    std::string book_file_opt          = "winrate_book.db";
+    int         book_minimax_depth     = 32;
+    int         book_random_margin_cp  = 0;
+    bool        auto_scale_threads_opt = true;
+
 #if defined(_WIN32)
-    std::string child_engine_opt    = "shogi_engine.exe";
+    std::string child_engine_opt       = "shogi_engine.exe";
 #else
-    std::string child_engine_opt    = "./shogi_engine";
+    std::string child_engine_opt       = "./shogi_engine";
 #endif
-    bool        child_own_book_opt  = false;
-    int         child_threads_opt   = default_threads_count();
-    int         child_hash_opt      = 256;
-    uint64_t    child_nodelimit_opt = 0;
-    std::string child_eval_dir_opt  = "";
-    std::string child_eval_file_opt = "";
-    std::string child_prog_file_opt = "";
-    int         child_fv_scale_opt  = 0; // 0 = preserve child engine's own tuned default (Suisho 5 or shogi_engine)
+    bool        child_own_book_opt     = false;
+    int         child_threads_opt      = default_threads_count();
+    int         child_hash_opt         = 256;
+    uint64_t    opt_nodelimit          = 0;
+    uint64_t    opt_nodeslimit         = 0;
+    auto get_configured_nodelimit = [&]() -> uint64_t {
+        if (opt_nodelimit > 0 && opt_nodeslimit > 0) return std::min(opt_nodelimit, opt_nodeslimit);
+        return (opt_nodelimit > 0) ? opt_nodelimit : opt_nodeslimit;
+    };
+    std::string child_eval_dir_opt     = "";
+    std::string child_eval_file_opt    = "";
+    std::string child_prog_file_opt    = "";
+    int         child_fv_scale_opt     = 0;
     std::vector<std::pair<std::string, std::string>> custom_passthrough_opts;
 
-    bool        book_dirty          = true;
-    bool        child_dirty         = true;
+    bool        book_dirty             = true;
+    bool        child_dirty            = true;
+    int         applied_child_threads  = -1;
     WinrateBook book;
     ExternalUsiEngine child_engine;
 
     Board board;
     board.set_startpos();
     std::string last_position_cmd = "position startpos";
+    uint64_t game_rng_seed = fresh_game_seed();
 
     std::atomic<bool> proxy_searching{false};
     std::thread go_thread;
 
-    auto ensure_book_and_child_loaded = [&]() {
+    auto sync_child_threads = [&](uint64_t active_nodelimit) {
+        if (!child_engine.is_running()) return;
+        const int eff_t = effective_child_threads(child_threads_opt, active_nodelimit, auto_scale_threads_opt);
+        if (eff_t != applied_child_threads) {
+            child_engine.configure_threads(eff_t);
+            applied_child_threads = eff_t;
+        }
+    };
+
+    auto ensure_book_and_child_loaded = [&](uint64_t active_nodelimit) {
         if (book_dirty) {
             book_dirty = false;
             const std::string resolved_book = resolve_sibling_or_cwd_path(book_file_opt);
@@ -93,18 +130,23 @@ int main() {
             } else {
                 book.clear();
                 std::cout << "info string [WinrateBook] Book not loaded (" << b_err
-                          << ") -> will use ChildEnginePath directly\n";
+                          << ") -> using ChildEnginePath directly\n";
             }
         }
 
+        const uint64_t eff_nl = (active_nodelimit > 0) ? active_nodelimit : get_configured_nodelimit();
         if (child_dirty || !child_engine.is_running()) {
             child_dirty = false;
+            applied_child_threads = -1;
             std::string c_err;
             if (child_engine.start(child_engine_opt, {}, &c_err, /*defer_isready=*/true)) {
                 child_engine.configure_own_book(child_own_book_opt);
-                child_engine.configure_threads(child_threads_opt);
+                child_engine.configure_zero_overhead_local_pipe();
+                const int eff_t = effective_child_threads(child_threads_opt, eff_nl, auto_scale_threads_opt);
+                child_engine.configure_threads(eff_t);
+                applied_child_threads = eff_t;
                 child_engine.configure_hash_mb(child_hash_opt);
-                child_engine.configure_node_limit(child_nodelimit_opt);
+                child_engine.configure_node_limit(get_configured_nodelimit());
 
                 if (!child_eval_dir_opt.empty())  child_engine.set_option_if_supported("EvalDir", child_eval_dir_opt);
                 if (!child_eval_file_opt.empty()) child_engine.set_option_if_supported("EvalFile", child_eval_file_opt);
@@ -120,7 +162,10 @@ int main() {
                     const std::string label = child_engine.engine_id_name().empty()
                         ? child_engine.exe_path()
                         : (child_engine.engine_id_name() + " (" + child_engine.exe_path() + ")");
-                    std::cout << "info string [WinrateBook] Connected child engine: " << label << "\n";
+                    std::cout << "info string [WinrateBook] Connected child engine: " << label
+                              << " [threads=" << applied_child_threads
+                              << ", hash_mb=" << child_hash_opt
+                              << ", nodelimit=" << eff_nl << "]\n";
                 } else {
                     std::cout << "info string [WinrateBook] WARNING: Child engine failed during isready: "
                               << child_engine.exe_path() << "\n";
@@ -130,6 +175,7 @@ int main() {
                           << c_err << ")\n";
             }
         } else {
+            sync_child_threads(eff_nl);
             child_engine.ensure_ready();
         }
     };
@@ -154,7 +200,9 @@ int main() {
             std::cout << "id name ShogiEngine_WinrateBook\n";
             std::cout << "id author ShogiAI\n";
             std::cout << "option name BookFile type string default " << book_file_opt << "\n";
-            std::cout << "option name BookMinimaxDepth type spin default " << book_minimax_depth << " min 1 max 200\n";
+            std::cout << "option name BookMinimaxDepth type spin default " << book_minimax_depth << " min 1 max 256\n";
+            std::cout << "option name BookRandomMarginCp type spin default " << book_random_margin_cp << " min 0 max 100\n";
+            std::cout << "option name AutoScaleThreadsOnNodeLimit type check default true\n";
             std::cout << "option name ChildEnginePath type string default " << child_engine_opt << "\n";
             std::cout << "option name ChildOwnBook type check default false\n";
             std::cout << "option name Threads type spin default " << child_threads_opt << " min 1 max 256\n";
@@ -168,7 +216,7 @@ int main() {
             std::cout.flush();
 
         } else if (cmd == "isready") {
-            ensure_book_and_child_loaded();
+            ensure_book_and_child_loaded(get_configured_nodelimit());
             std::cout << "readyok\n";
             std::cout.flush();
 
@@ -188,7 +236,12 @@ int main() {
                 book_file_opt = value;
                 book_dirty    = true;
             } else if (lname == "bookminimaxdepth" && !value.empty()) {
-                try { book_minimax_depth = std::clamp(std::stoi(value), 1, 200); } catch (...) {}
+                try { book_minimax_depth = std::clamp(std::stoi(value), 1, 256); } catch (...) {}
+            } else if (lname == "bookrandommargincp" && !value.empty()) {
+                try { book_random_margin_cp = std::clamp(std::stoi(value), 0, 100); } catch (...) {}
+            } else if (lname == "autoscalethreadsonnodelimit") {
+                auto_scale_threads_opt = (to_lower_str(value) == "true" || value == "1");
+                sync_child_threads(get_configured_nodelimit());
             } else if (lname == "childenginepath") {
                 if (!value.empty() && value != child_engine_opt) {
                     child_engine_opt = value;
@@ -200,7 +253,7 @@ int main() {
             } else if ((lname == "threads" || lname == "usi_threads") && !value.empty()) {
                 try {
                     child_threads_opt = std::clamp(std::stoi(value), 1, 256);
-                    if (child_engine.is_running()) child_engine.configure_threads(child_threads_opt);
+                    sync_child_threads(get_configured_nodelimit());
                 } catch (...) {}
             } else if ((lname == "usi_hash" || lname == "hash") && !value.empty()) {
                 try {
@@ -209,8 +262,14 @@ int main() {
                 } catch (...) {}
             } else if ((lname == "nodelimit" || lname == "nodeslimit") && !value.empty()) {
                 try {
-                    child_nodelimit_opt = (!value.empty() && value[0] == '-') ? 0ULL : std::stoull(value);
-                    if (child_engine.is_running()) child_engine.configure_node_limit(child_nodelimit_opt);
+                    const uint64_t parsed = (!value.empty() && value[0] == '-') ? 0ULL : std::stoull(value);
+                    if (lname == "nodelimit") opt_nodelimit  = parsed;
+                    else                      opt_nodeslimit = parsed;
+                    const uint64_t eff_nl = get_configured_nodelimit();
+                    if (child_engine.is_running()) {
+                        child_engine.configure_node_limit(eff_nl);
+                        sync_child_threads(eff_nl);
+                    }
                 } catch (...) {}
             } else if (lname == "evaldir") {
                 child_eval_dir_opt = value;
@@ -244,6 +303,7 @@ int main() {
         } else if (cmd == "usinewgame") {
             board.set_startpos();
             last_position_cmd = "position startpos";
+            game_rng_seed = fresh_game_seed();
             if (child_engine.is_running()) {
                 child_engine.send_usinewgame();
             }
@@ -283,12 +343,22 @@ int main() {
             }
 
         } else if (cmd == "go") {
-            ensure_book_and_child_loaded();
+            uint64_t go_nodes = 0;
+            {
+                std::string gtok;
+                while (iss >> gtok) {
+                    if (gtok == "nodes") iss >> go_nodes;
+                }
+            }
+            const uint64_t active_nl = (go_nodes > 0) ? go_nodes : get_configured_nodelimit();
+            ensure_book_and_child_loaded(active_nl);
 
-            // 1. Check `winrate_book.db` first!
+            // 1. Compute current position Zobrist hash and run Black-winrate minimax over `winrate_book.db`
             const auto t0 = std::chrono::steady_clock::now();
             Board book_board = board;
-            const BookMinimaxResult bres = book.search_minimax(book_board, book_minimax_depth);
+            const uint64_t seed_for_turn = (book_random_margin_cp > 0) ? game_rng_seed : 0ULL;
+            const BookMinimaxResult bres = book.search_minimax(
+                book_board, book_minimax_depth, book_random_margin_cp, seed_for_turn);
 
             if (bres.in_book && bres.best_move != MOVE_NONE) {
                 const int elapsed = std::max(1, static_cast<int>(
@@ -298,8 +368,9 @@ int main() {
 
                 std::ostringstream msg;
                 msg << std::fixed << std::setprecision(1)
-                    << "info string [勝率定跡ヒット] 先手勝率=" << (bres.black_winrate * 100.0) << "%"
-                    << " / 手番勝率=" << (bres.stm_winrate * 100.0) << "%"
+                    << "info string [WinrateBook HIT] move=" << move_to_usi(bres.best_move)
+                    << " black_wr=" << (bres.black_winrate * 100.0) << "%"
+                    << " stm_wr=" << (bres.stm_winrate * 100.0) << "%"
                     << " (winrate=" << std::setprecision(4) << bres.black_winrate
                     << ", minimax_depth=" << bres.reached_depth
                     << ", book_nodes=" << bres.visited_nodes << ")";
@@ -319,17 +390,18 @@ int main() {
                 continue;
             }
 
-            // 2. Out of book (or book leaf reached): delegate asynchronously to ChildEnginePath!
+            // 2. Out of book (or book leaf with 0 continuations): delegate to external Shogi engine
             const std::string engine_tag = child_engine.engine_id_name().empty()
                 ? child_engine.exe_path()
                 : child_engine.engine_id_name();
 
             if (bres.hash_present) {
-                std::cout << "info string [勝率定跡終端] 現在ノード先手勝率="
+                std::cout << "info string [WinrateBook LEAF] node_black_wr="
                           << std::fixed << std::setprecision(1) << (bres.node_black_wr * 100.0)
-                          << "% -> 通常将棋AI (" << engine_tag << ") に指し継ぎます\n";
+                          << "% -> handing off to engine (" << engine_tag << ")\n";
             } else {
-                std::cout << "info string [定跡外] 通常将棋AI (" << engine_tag << ") で探索します\n";
+                std::cout << "info string [WinrateBook OUT] out of book -> handing off to engine ("
+                          << engine_tag << ")\n";
             }
             std::cout.flush();
 
@@ -343,7 +415,15 @@ int main() {
             }
 
             const std::string pos_cmd_copy = last_position_cmd;
-            const std::string go_cmd_copy  = line;
+            std::string go_cmd_copy = line;
+            if (active_nl > 0 && go_nodes == 0 &&
+                to_lower_str(line).find("searchmoves") == std::string::npos &&
+                to_lower_str(line).find("infinite") == std::string::npos &&
+                to_lower_str(line).find("mate") == std::string::npos) {
+                // Belt-and-suspenders: pass explicit `nodes <N>` on `go` in addition to `NodesLimit` option
+                child_engine.configure_node_limit(active_nl);
+                go_cmd_copy += " nodes " + std::to_string(active_nl);
+            }
             std::promise<void> started;
             std::future<void> fut = started.get_future();
 

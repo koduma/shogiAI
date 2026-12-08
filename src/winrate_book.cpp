@@ -15,7 +15,9 @@
 #include <cstdio>
 #include <fstream>
 #include <iomanip>
+#include <random>
 #include <sstream>
+#include <utility>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -31,24 +33,39 @@ bool WinrateBook::contains(uint64_t hash) const {
     return table_.find(hash) != table_.end();
 }
 
-uint8_t WinrateBook::get_repertoire_mask(uint64_t hash) const {
-    const auto it = mask_table_.find(hash);
-    return (it != mask_table_.end()) ? it->second : static_cast<uint8_t>(BOOK_REP_NONE);
-}
-
-bool WinrateBook::contains_for_mask(uint64_t hash, uint8_t req_mask) const {
-    const auto it = mask_table_.find(hash);
-    return (it != mask_table_.end()) && ((it->second & req_mask) != 0);
-}
-
 double WinrateBook::get_black_winrate(uint64_t hash, double fallback) const {
     const auto it = table_.find(hash);
     return (it != table_.end()) ? it->second : fallback;
 }
 
-void WinrateBook::put(uint64_t hash, double black_winrate, uint8_t rep_mask) {
-    table_[hash]      = std::clamp(black_winrate, 0.0, 1.0);
-    mask_table_[hash] = (rep_mask == BOOK_REP_NONE) ? static_cast<uint8_t>(BOOK_REP_BOTH) : rep_mask;
+uint32_t WinrateBook::get_sample_count(uint64_t hash) const {
+    const auto it = sample_counts_.find(hash);
+    return (it != sample_counts_.end()) ? it->second : 0u;
+}
+
+void WinrateBook::put(uint64_t hash, double black_winrate, uint32_t samples) {
+    table_[hash]         = std::clamp(black_winrate, 0.0, 1.0);
+    sample_counts_[hash] = std::max<uint32_t>(1u, samples);
+}
+
+double WinrateBook::merge_selfplay_result(uint64_t hash, double new_black_winrate, uint32_t new_games) {
+    const double clamped_new = std::clamp(new_black_winrate, 0.0, 1.0);
+    const uint32_t add_n = std::max<uint32_t>(1u, new_games);
+    const auto it = table_.find(hash);
+    if (it == table_.end()) {
+        table_[hash]         = clamped_new;
+        sample_counts_[hash] = add_n;
+        return clamped_new;
+    }
+    const uint32_t prev_n = std::max<uint32_t>(1u, get_sample_count(hash));
+    const uint64_t tot_n  = static_cast<uint64_t>(prev_n) + static_cast<uint64_t>(add_n);
+    const double merged   = std::clamp(
+        (it->second * static_cast<double>(prev_n) + clamped_new * static_cast<double>(add_n))
+        / static_cast<double>(tot_n),
+        0.0, 1.0);
+    it->second           = merged;
+    sample_counts_[hash] = static_cast<uint32_t>(std::min<uint64_t>(tot_n, UINT32_MAX));
+    return merged;
 }
 
 bool WinrateBook::load(const std::string& path, std::string* err_out) {
@@ -59,14 +76,13 @@ bool WinrateBook::load(const std::string& path, std::string* err_out) {
     }
 
     table_.clear();
-    mask_table_.clear();
+    sample_counts_.clear();
     std::string line;
     size_t line_no = 0;
     while (std::getline(ifs, line)) {
         ++line_no;
         if (!line.empty() && line.back() == '\r') line.pop_back();
 
-        // Strip leading/trailing whitespace and optional '(' / ')'
         size_t s = 0;
         while (s < line.size() && std::isspace(static_cast<unsigned char>(line[s]))) ++s;
         if (s >= line.size() || line[s] == '#') continue;
@@ -86,10 +102,6 @@ bool WinrateBook::load(const std::string& path, std::string* err_out) {
         std::string h_tok;
         double wr = 0.5;
         if (!(iss >> h_tok >> wr)) continue;
-        int opt_mask = static_cast<int>(BOOK_REP_BOTH);
-        if (iss >> opt_mask) {
-            if (opt_mask < 1 || opt_mask > 3) opt_mask = static_cast<int>(BOOK_REP_BOTH);
-        }
 
         try {
             uint64_t h = 0;
@@ -98,8 +110,8 @@ bool WinrateBook::load(const std::string& path, std::string* err_out) {
             } else {
                 h = std::stoull(h_tok, nullptr, 0);
             }
-            table_[h]      = std::clamp(wr, 0.0, 1.0);
-            mask_table_[h] = static_cast<uint8_t>(opt_mask);
+            table_[h]         = std::clamp(wr, 0.0, 1.0);
+            sample_counts_[h] = 50u;
         } catch (...) {
             if (err_out) {
                 std::ostringstream oss;
@@ -127,14 +139,8 @@ bool WinrateBook::save_atomic(const std::string& path, std::string* err_out) con
 
         ofs << std::fixed << std::setprecision(6);
         for (const auto& kv : sorted_rows) {
-            std::ostringstream hs;
-            hs << "0x" << std::hex << std::setw(16) << std::setfill('0') << kv.first;
-            const uint8_t m = get_repertoire_mask(kv.first);
-            if (m != BOOK_REP_BOTH && m != BOOK_REP_NONE) {
-                ofs << hs.str() << "," << kv.second << "," << static_cast<int>(m) << "\n";
-            } else {
-                ofs << hs.str() << "," << kv.second << "\n";
-            }
+            ofs << "0x" << std::hex << std::setw(16) << std::setfill('0') << kv.first
+                << std::dec << "," << kv.second << "\n";
         }
         ofs.flush();
         if (!ofs.good()) {
@@ -197,19 +203,43 @@ struct MemoVal {
 
 struct MinimaxCtx {
     const WinrateBook& book;
-    uint8_t            req_mask      = BOOK_REP_BOTH;
     uint64_t           visited_nodes = 0;
     std::vector<uint64_t> path_stack{};
     std::unordered_map<MemoKey, MemoVal, MemoKeyHash> exact_memo{};
-    MinimaxCtx(const WinrateBook& b, uint8_t m) : book(b), req_mask(m) {}
+    explicit MinimaxCtx(const WinrateBook& b) : book(b) {}
 };
 
-// Minimax with DAG memoization & cycle protection over `book`
+bool is_better_minimax_move(bool is_black,
+                            double cand_bwr, double cand_imm, size_t cand_pv_len,
+                            double best_bwr, double best_imm, size_t best_pv_len,
+                            bool has_best) {
+    if (!has_best) return true;
+    constexpr double EPS = 1e-9;
+    if (is_black) {
+        if (cand_bwr > best_bwr + EPS) return true;
+        if (std::abs(cand_bwr - best_bwr) <= EPS) {
+            if (cand_imm > best_imm + EPS) return true;
+            if (std::abs(cand_imm - best_imm) <= EPS && best_pv_len > 0) {
+                return (cand_bwr >= 0.5) ? (cand_pv_len < best_pv_len) : (cand_pv_len > best_pv_len);
+            }
+        }
+    } else {
+        if (cand_bwr < best_bwr - EPS) return true;
+        if (std::abs(cand_bwr - best_bwr) <= EPS) {
+            if (cand_imm < best_imm - EPS) return true;
+            if (std::abs(cand_imm - best_imm) <= EPS && best_pv_len > 0) {
+                return (cand_bwr <= 0.5) ? (cand_pv_len < best_pv_len) : (cand_pv_len > best_pv_len);
+            }
+        }
+    }
+    return false;
+}
+
+// Minimax over `book` with DAG memoization and repetition/cycle safety
 MemoVal book_minimax_rec(MinimaxCtx& ctx, Board& board, int rem_depth) {
     ++ctx.visited_nodes;
     const uint64_t h = board.hash();
 
-    // Repetition / cycle check along active search path
     const RepetitionResult rep = board.repetition_result();
     if (rep == RepetitionResult::DRAW) {
         return {0.5, {}};
@@ -240,20 +270,18 @@ MemoVal book_minimax_rec(MinimaxCtx& ctx, Board& board, int rem_depth) {
         return {mate_bwr, {}};
     }
 
-    // Collect legal moves whose destination hash exists in `winrate_book.db`
     std::vector<std::pair<Move, double>> book_children;
     book_children.reserve(static_cast<size_t>(legal.size()));
     for (int i = 0; i < legal.size(); ++i) {
         const Move m = legal[i];
         board.do_move(m, false);
         const uint64_t ch = board.hash();
-        if (ctx.book.contains_for_mask(ch, ctx.req_mask)) {
+        if (ctx.book.contains(ch)) {
             book_children.push_back({m, ctx.book.get_black_winrate(ch, 0.5)});
         }
         board.undo_move(m);
     }
 
-    // Leaf node of `winrate_book.db` (e.g. +600->1.0 pruned, -600->0.0 pruned, or ply-200 leaf)
     if (book_children.empty()) {
         return {self_bwr, {}};
     }
@@ -268,6 +296,7 @@ MemoVal book_minimax_rec(MinimaxCtx& ctx, Board& board, int rem_depth) {
 
     double best_bwr = is_black ? -1.0 : 2.0;
     double best_imm = is_black ? -1.0 : 2.0;
+    bool   has_best = false;
     std::vector<Move> best_pv;
 
     for (const auto& cand : book_children) {
@@ -278,36 +307,11 @@ MemoVal book_minimax_rec(MinimaxCtx& ctx, Board& board, int rem_depth) {
         MemoVal child_val = book_minimax_rec(ctx, board, rem_depth - 1);
         board.undo_move(m);
 
-        bool better = false;
-        constexpr double EPS = 1e-9;
-        if (is_black) {
-            if (child_val.black_wr > best_bwr + EPS) {
-                better = true;
-            } else if (std::abs(child_val.black_wr - best_bwr) <= EPS) {
-                if (imm_wr > best_imm + EPS) {
-                    better = true;
-                } else if (std::abs(imm_wr - best_imm) <= EPS && !best_pv.empty()) {
-                    // Prefer faster win when winning (>0.5), longer resistance when losing (<0.5)
-                    better = (child_val.black_wr >= 0.5)
-                           ? (child_val.pv.size() + 1 < best_pv.size())
-                           : (child_val.pv.size() + 1 > best_pv.size());
-                }
-            }
-        } else {
-            if (child_val.black_wr < best_bwr - EPS) {
-                better = true;
-            } else if (std::abs(child_val.black_wr - best_bwr) <= EPS) {
-                if (imm_wr < best_imm - EPS) {
-                    better = true;
-                } else if (std::abs(imm_wr - best_imm) <= EPS && !best_pv.empty()) {
-                    better = (child_val.black_wr <= 0.5)
-                           ? (child_val.pv.size() + 1 < best_pv.size())
-                           : (child_val.pv.size() + 1 > best_pv.size());
-                }
-            }
-        }
-
-        if (better) {
+        if (is_better_minimax_move(is_black,
+                                   child_val.black_wr, imm_wr, child_val.pv.size() + 1,
+                                   best_bwr, best_imm, best_pv.size(),
+                                   has_best)) {
+            has_best = true;
             best_bwr = child_val.black_wr;
             best_imm = imm_wr;
             best_pv.clear();
@@ -329,7 +333,8 @@ MemoVal book_minimax_rec(MinimaxCtx& ctx, Board& board, int rem_depth) {
 
 BookMinimaxResult WinrateBook::search_minimax(Board& board,
                                               int max_depth,
-                                              double max_transposition_drop) const {
+                                              int random_margin_cp,
+                                              uint64_t rng_seed) const {
     BookMinimaxResult res{};
     const uint64_t root_hash = board.hash();
     if (!contains(root_hash)) {
@@ -339,44 +344,104 @@ BookMinimaxResult WinrateBook::search_minimax(Board& board,
     res.hash_present  = true;
     res.node_black_wr = get_black_winrate(root_hash, 0.5);
 
+    MoveList legal;
+    generate_legal_moves(board, legal);
+    if (legal.empty()) {
+        return res;
+    }
+
+    std::vector<std::pair<Move, double>> root_children;
+    root_children.reserve(static_cast<size_t>(legal.size()));
+    for (int i = 0; i < legal.size(); ++i) {
+        const Move m = legal[i];
+        board.do_move(m, false);
+        const uint64_t ch = board.hash();
+        if (contains(ch)) {
+            root_children.push_back({m, get_black_winrate(ch, 0.5)});
+        }
+        board.undo_move(m);
+    }
+
+    if (root_children.empty()) {
+        // Current hash is a leaf in `winrate_book.db` with 0 recorded continuations -> hand off to engine
+        return res;
+    }
+
     const int clamped_depth = std::clamp(max_depth, 1, 256);
     const Color stm = board.side_to_move();
-    const uint8_t preferred_mask = (stm == BLACK) ? BOOK_REP_SENTE : BOOK_REP_GOTE;
-    const uint8_t active_mask = contains_for_mask(root_hash, preferred_mask)
-        ? preferred_mask
-        : static_cast<uint8_t>(BOOK_REP_BOTH);
+    const bool is_black = (stm == BLACK);
 
-    MinimaxCtx ctx(*this, active_mask);
-    MemoVal mv = book_minimax_rec(ctx, board, clamped_depth);
-    // If preferred mask had 0 continuations (e.g. transposed into other repertoire), try any book continuation!
-    if (mv.pv.empty() && active_mask != BOOK_REP_BOTH) {
-        MinimaxCtx fallback_ctx(*this, BOOK_REP_BOTH);
-        mv = book_minimax_rec(fallback_ctx, board, clamped_depth);
-        res.visited_nodes = ctx.visited_nodes + fallback_ctx.visited_nodes;
-    } else {
-        res.visited_nodes = ctx.visited_nodes;
+    MinimaxCtx ctx(*this);
+    ++ctx.visited_nodes; // count root
+    ctx.path_stack.push_back(root_hash);
+
+    struct RootCand {
+        Move              move;
+        double            bwr;
+        double            stm_wr;
+        double            imm_bwr;
+        int               score_cp;
+        std::vector<Move> pv;
+    };
+    std::vector<RootCand> scored;
+    scored.reserve(root_children.size());
+
+    for (const auto& rc : root_children) {
+        const Move m = rc.first;
+        board.do_move(m);
+        MemoVal cv = book_minimax_rec(ctx, board, clamped_depth - 1);
+        board.undo_move(m);
+
+        std::vector<Move> full_pv;
+        full_pv.reserve(cv.pv.size() + 1);
+        full_pv.push_back(m);
+        for (Move pm : cv.pv) full_pv.push_back(pm);
+
+        const double stm_wr = is_black ? cv.black_wr : (1.0 - cv.black_wr);
+        scored.push_back(RootCand{
+            m, cv.black_wr, stm_wr, rc.second, winrate_to_cp(stm_wr), std::move(full_pv)
+        });
     }
+    ctx.path_stack.pop_back();
+    res.visited_nodes = ctx.visited_nodes;
 
-    if (mv.pv.empty()) {
-        // Current hash is a leaf in `winrate_book.db` with 0 children in DB -> hand off to engine!
+    if (scored.empty()) {
         return res;
     }
 
-    const double root_stm_wr  = (stm == BLACK) ? res.node_black_wr : (1.0 - res.node_black_wr);
-    const double child_stm_wr = (stm == BLACK) ? mv.black_wr       : (1.0 - mv.black_wr);
+    std::sort(scored.begin(), scored.end(), [&](const RootCand& a, const RootCand& b) {
+        return is_better_minimax_move(is_black,
+                                      a.bwr, a.imm_bwr, a.pv.size(),
+                                      b.bwr, b.imm_bwr, b.pv.size(),
+                                      true);
+    });
 
-    // Guard against unexpanded beam-boundary leaves that only accidentally transpose into
-    // a much worse unrelated book node:
-    if (max_transposition_drop > 0.0 && child_stm_wr + max_transposition_drop < root_stm_wr) {
-        return res;
+    size_t pick_idx = 0;
+    if (random_margin_cp > 0 && rng_seed != 0 && scored.size() > 1) {
+        const int best_cp = scored.front().score_cp;
+        std::vector<double> weights;
+        for (const auto& sc : scored) {
+            const int drop = best_cp - sc.score_cp;
+            if (drop <= random_margin_cp) {
+                weights.push_back(std::exp(-static_cast<double>(std::max(0, drop)) / 8.0));
+            } else {
+                break;
+            }
+        }
+        if (weights.size() > 1) {
+            std::mt19937_64 rng(rng_seed ^ root_hash);
+            std::discrete_distribution<size_t> dist(weights.begin(), weights.end());
+            pick_idx = dist(rng);
+        }
     }
 
+    RootCand& chosen  = scored[pick_idx];
     res.in_book       = true;
-    res.best_move     = mv.pv.front();
-    res.black_winrate = mv.black_wr;
-    res.stm_winrate   = child_stm_wr;
-    res.score_cp_stm  = winrate_to_cp(child_stm_wr);
-    res.reached_depth = static_cast<int>(mv.pv.size());
-    res.pv            = std::move(mv.pv);
+    res.best_move     = chosen.move;
+    res.black_winrate = chosen.bwr;
+    res.stm_winrate   = chosen.stm_wr;
+    res.score_cp_stm  = chosen.score_cp;
+    res.reached_depth = static_cast<int>(chosen.pv.size());
+    res.pv            = std::move(chosen.pv);
     return res;
 }
