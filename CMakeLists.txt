@@ -51,7 +51,7 @@ target_compile_definitions(shogi_core PRIVATE SHOGIAI_SOURCE_DIR="${CMAKE_SOURCE
 add_executable(shogi_engine src/main.cpp)
 target_link_libraries(shogi_engine PRIVATE shogi_core Threads::Threads)
 
-# ---- 2. Win-Rate Opening Book Generator (200-ply Beam Search + 100 Self-Play Rollouts) ----
+# ---- 2. Win-Rate Opening Book Generator (Diverse Greedy Self-Play + 50 Rollouts/Ply) ----
 add_executable(winrate_book_gen src/book_gen_main.cpp)
 target_link_libraries(winrate_book_gen PRIVATE shogi_core Threads::Threads)
 
