@@ -1407,7 +1407,8 @@ static void test_lazy_smp_multithreaded_search() {
 
 
 // ============================================================
-// Test: WinrateBook DB load/save & Minimax search (Black max, White min, leaf handoff)
+// Test: Evaluation Book DB (hash, black_eval) load/save & Minimax search
+//       (Black maximizes black_eval, White minimizes black_eval, leaf/out handoff)
 // ============================================================
 static void test_winrate_book_db_and_minimax() {
     Board root;
@@ -1419,8 +1420,8 @@ static void test_winrate_book_db_and_minimax() {
     const Move m_3c3d = usi_to_move("3c3d");
     const Move m_8c8d = usi_to_move("8c8d");
 
-    // Branch A: 7g7f -> White can choose 3c3d (Black wr 0.58) or 8c8d (Black wr 0.52)
-    //   White minimizes Black wr -> White picks 8c8d (0.52) -> backed-up value of 7g7f is 0.52!
+    // Branch A: 7g7f -> White can choose 3c3d (black_eval +95) or 8c8d (black_eval +25)
+    //   White minimizes black_eval -> White picks 8c8d (+25) -> backed-up value of 7g7f is +25!
     root.do_move(m_7g7f);
     const uint64_t h_7g7f = root.hash();
     root.do_move(m_3c3d);
@@ -1431,9 +1432,9 @@ static void test_winrate_book_db_and_minimax() {
     root.undo_move(m_8c8d);
     root.undo_move(m_7g7f);
 
-    // Branch B: 2g2f -> White can choose 3c3d (Black wr 0.61) or 8c8d (Black wr 1.00, +600 pruned leaf!)
-    //   White minimizes Black wr -> White picks 3c3d (0.61) -> backed-up value of 2g2f is 0.61!
-    //   At root, Black maximizes Black wr: max(0.52 [7g7f], 0.61 [2g2f]) = 0.61 -> Black picks 2g2f!
+    // Branch B: 2g2f -> White can choose 3c3d (black_eval +70) or 8c8d (black_eval +240)
+    //   White minimizes black_eval -> White picks 3c3d (+70) -> backed-up value of 2g2f is +70!
+    //   At root, Black maximizes black_eval: max(+25 [7g7f], +70 [2g2f]) = +70 -> Black picks 2g2f!
     root.do_move(m_2g2f);
     const uint64_t h_2g2f = root.hash();
     root.do_move(m_3c3d);
@@ -1445,15 +1446,15 @@ static void test_winrate_book_db_and_minimax() {
     root.undo_move(m_2g2f);
 
     WinrateBook book;
-    book.put(h_root,      0.54);
-    book.put(h_7g7f,      0.55);
-    book.put(h_7g7f_3c3d, 0.58);
-    book.put(h_7g7f_8c8d, 0.52);
-    book.put(h_2g2f,      0.56);
-    book.put(h_2g2f_3c3d, 0.61);
-    book.put(h_2g2f_8c8d, 1.00);
+    book.put(h_root,      38);
+    book.put(h_7g7f,      45);
+    book.put(h_7g7f_3c3d, 95);
+    book.put(h_7g7f_8c8d, 25);
+    book.put(h_2g2f,      52);
+    book.put(h_2g2f_3c3d, 70);
+    book.put(h_2g2f_8c8d, 240);
 
-    const std::string tmp_db = "test_tmp_winrate_book.db";
+    const std::string tmp_db = "test_tmp_eval_book.db";
     std::string err;
     CHECK(book.save_atomic(tmp_db, &err));
 
@@ -1462,15 +1463,17 @@ static void test_winrate_book_db_and_minimax() {
     CHECK_EQ(loaded.size(), 7u);
     std::remove(tmp_db.c_str());
 
-    // 1. Root (Black to move): minimax picks 2g2f with backed-up Black winrate 0.61 (PV: 2g2f 3c3d)
+    // 1. Root (Black to move): minimax picks 2g2f with backed-up black_eval +70 (PV: 2g2f 3c3d)
     {
         Board b;
         b.set_startpos();
         const BookMinimaxResult r = loaded.search_minimax(b, 16);
         CHECK(r.in_book);
         CHECK_EQ(r.best_move, m_2g2f);
-        CHECK(std::abs(r.black_winrate - 0.61) < 1e-6);
-        CHECK(std::abs(r.stm_winrate - 0.61) < 1e-6);
+        CHECK_EQ(r.black_eval, 70);
+        CHECK_EQ(r.stm_eval, 70);
+        CHECK_EQ(r.score_cp_stm, 70);
+        CHECK_EQ(r.node_black_eval, 38);
         CHECK_EQ(r.pv.size(), 2u);
         if (r.pv.size() == 2u) {
             CHECK_EQ(r.pv[0], m_2g2f);
@@ -1478,7 +1481,7 @@ static void test_winrate_book_db_and_minimax() {
         }
     }
 
-    // 2. After 7g7f (White to move): minimax minimizes Black winrate -> picks 8c8d (Black wr 0.52, White wr 0.48)
+    // 2. After 7g7f (White to move): minimax minimizes black_eval -> picks 8c8d (black_eval +25, stm_eval -25)
     {
         Board b;
         b.set_startpos();
@@ -1486,12 +1489,13 @@ static void test_winrate_book_db_and_minimax() {
         const BookMinimaxResult r = loaded.search_minimax(b, 16);
         CHECK(r.in_book);
         CHECK_EQ(r.best_move, m_8c8d);
-        CHECK(std::abs(r.black_winrate - 0.52) < 1e-6);
-        CHECK(std::abs(r.stm_winrate - 0.48) < 1e-6);
+        CHECK_EQ(r.black_eval, 25);
+        CHECK_EQ(r.stm_eval, -25);
+        CHECK_EQ(r.score_cp_stm, -25);
     }
 
-    // 3. Leaf book node (`2g2f 8c8d`, pruned at +600 -> 1.0, 0 children in DB):
-    //    `hash_present` is true, `in_book` is false so player hands off cleanly to `shogi_engine`!
+    // 3. Leaf book node (`2g2f 8c8d`, 0 children in DB):
+    //    `hash_present` is true, `in_book` is false so player hands off cleanly to external engine!
     {
         Board b;
         b.set_startpos();
@@ -1500,7 +1504,7 @@ static void test_winrate_book_db_and_minimax() {
         const BookMinimaxResult r = loaded.search_minimax(b, 16);
         CHECK(r.hash_present);
         CHECK(!r.in_book);
-        CHECK(std::abs(r.node_black_wr - 1.0) < 1e-6);
+        CHECK_EQ(r.node_black_eval, 240);
     }
 
     // 4. Out-of-book position (`1g1f`): `hash_present == false` and `in_book == false`
@@ -1513,7 +1517,6 @@ static void test_winrate_book_db_and_minimax() {
         CHECK(!r.in_book);
     }
 }
-
 
 static void test_greedy_diverse_move_selection() {
     const Move m_2g2f = usi_to_move("2g2f");
@@ -1529,14 +1532,14 @@ static void test_greedy_diverse_move_selection() {
     cfg.novelty_bonus_cp  = 24.0;
     cfg.softmax_temp_cp   = 12.0;
 
-    // 1. Hard strength gate: blunder (`-120 cp`) is NEVER picked across 200 random seeds,
+    // 1. Hard strength gate: blunder (`-40 cp` vs `+80 cp`) is NEVER picked across 200 random seeds,
     //    while multiple near-best moves (`2g2f`, `7g7f`, `6i7h` within 30cp) ARE diversified!
     {
         std::vector<GreedyCandidateMove> cands = {
             {m_2g2f, 0x1111ULL, 80, 0},
             {m_7g7f, 0x2222ULL, 74, 0},
             {m_6i7h, 0x3333ULL, 58, 0},
-            {m_9h9f, 0x4444ULL, -40, 0} // 120cp worse -> strictly excluded!
+            {m_9h9f, 0x4444ULL, -40, 0}
         };
         int cnt_2g2f = 0, cnt_7g7f = 0, cnt_6i7h = 0, cnt_blunder = 0;
         for (uint64_t seed = 1; seed <= 200; ++seed) {
@@ -1552,26 +1555,23 @@ static void test_greedy_diverse_move_selection() {
         CHECK(cnt_6i7h > 0);
     }
 
-    // 2. Novelty preference: when `2g2f` (+80cp) was already visited many times (`visits=15`)
-    //    and `7g7f` (+72cp, only 8cp weaker) is unvisited (`visits=0`), deterministic argmax (`temp=0`)
-    //    picks the unvisited near-best branch `7g7f`!
+    // 2. Novelty preference: unvisited near-best branch `7g7f` beats heavily visited `2g2f`
     {
         GreedyDiversityConfig det_cfg = cfg;
         det_cfg.softmax_temp_cp = 0.0;
         std::vector<GreedyCandidateMove> cands = {
-            {m_2g2f, 0x1111ULL, 80, 15}, // adj = 0 + 24/sqrt(16) = +6.0
-            {m_7g7f, 0x2222ULL, 72, 0},  // adj = -8 + 24/sqrt(1) = +16.0 -> wins!
-            {m_9h9f, 0x4444ULL, -40, 0}  // excluded by margin gate
+            {m_2g2f, 0x1111ULL, 80, 15},
+            {m_7g7f, 0x2222ULL, 72, 0},
+            {m_9h9f, 0x4444ULL, -40, 0}
         };
         CHECK_EQ(select_diverse_greedy_move(cands, 0, det_cfg, 42), m_7g7f);
     }
 
-    // 3. Tactical sole-move safety: when #2 move drops by 45cp > midgame_margin_cp (18cp) at ply 24,
-    //    ONLY #1 move is selected!
+    // 3. Tactical sole-move safety when #2 move drops beyond midgame_margin_cp
     {
         std::vector<GreedyCandidateMove> cands = {
             {m_2g2f, 0x1111ULL, 110, 10},
-            {m_7g7f, 0x2222ULL, 65, 0} // drop 45cp > 18cp
+            {m_7g7f, 0x2222ULL, 65, 0}
         };
         for (uint64_t seed = 1; seed <= 30; ++seed) {
             CHECK_EQ(select_diverse_greedy_move(cands, 24, cfg, seed), m_2g2f);
@@ -1582,20 +1582,26 @@ static void test_greedy_diverse_move_selection() {
 static void test_winrate_book_merge_and_append_format() {
     WinrateBook book;
     const uint64_t h1 = 0x123456789ABCDEF0ULL;
-    book.put(h1, 0.60, 50);
-    // Merging another 50 games with 0.40 winrate yields exact 0.50 average over 100 samples
-    const double merged = book.merge_selfplay_result(h1, 0.40, 50);
-    CHECK(std::abs(merged - 0.50) < 1e-9);
-    CHECK_EQ(book.get_sample_count(h1), 100u);
+    const uint64_t h2 = 0xFEDCBA9876543210ULL;
+    book.put(h1, 120, 1);
+    const int merged = book.merge_eval_result(h1, -40, 1);
+    CHECK_EQ(merged, 40);
+    CHECK_EQ(book.get_sample_count(h1), 2u);
 
-    const std::string tmp_path = "test_tmp_greedy_book.db";
+    const std::string tmp_path = "test_tmp_greedy_eval_book.db";
     std::remove(tmp_path.c_str());
-    CHECK(WinrateBook::append_record(tmp_path, h1, 0.54));
+    CHECK(WinrateBook::append_record(tmp_path, h1, -135));
+    {
+        // Also verify parenthesized `(hash, eval)` line parsing
+        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::app);
+        ofs << "(0xfedcba9876543210, +245)\n";
+    }
     WinrateBook loaded;
     std::string err;
     CHECK(loaded.load(tmp_path, &err));
-    CHECK_EQ(loaded.size(), 1u);
-    CHECK(std::abs(loaded.get_black_winrate(h1) - 0.54) < 1e-6);
+    CHECK_EQ(loaded.size(), 2u);
+    CHECK_EQ(loaded.get_black_eval(h1), -135);
+    CHECK_EQ(loaded.get_black_eval(h2), 245);
     std::remove(tmp_path.c_str());
 }
 
