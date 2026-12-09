@@ -1,4 +1,4 @@
-﻿// Workaround for MinGW-w64 GCC Bug 65782 / 54412:
+// Workaround for MinGW-w64 GCC Bug 65782 / 54412:
 // `-march=native` on AVX-512 CPUs emits `.seh_savexmm %xmm16..31` (rejected by GNU as on Win64 SEH)
 // and 64-byte ZMM stack spills. Disable AVX-512 on MinGW GCC while keeping full AVX2/FMA/BMI2 active.
 #if (defined(_WIN32) && defined(__GNUC__) && !defined(__clang__)) || defined(SHOGIAI_FORCE_NO_AVX512_TEST)
@@ -15,7 +15,6 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
-//#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <thread>
@@ -30,8 +29,10 @@
 #include <windows.h>
 #else
 #include <climits>
+#include <dirent.h>
 #include <errno.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -65,12 +66,15 @@ int score_candidate_engine_filename(const std::string& fname_orig) {
 
 #if defined(_WIN32)
     if (f.size() < 5 || f.substr(f.size() - 4) != ".exe") return -1;
+#else
+    if (f.find('.') != std::string::npos) return -1;
 #endif
 
     int score = 10;
     // Match "suisho", "tsuyoura", or Suisho kanji filename bytes (UTF-8 or Windows CP932)
     if (f.find("suisho") != std::string::npos ||
         f.find("tsuyoura") != std::string::npos ||
+        f.find("tuyo") != std::string::npos ||
         fname_orig.find("\xE6\xB0\xB4\xE5\x8C\xA0") != std::string::npos ||
         fname_orig.find("\x90\x85\x8F\xBA") != std::string::npos) score += 100;
     if (f.find("yaneura") != std::string::npos)  score += 90;
@@ -84,9 +88,47 @@ int score_candidate_engine_filename(const std::string& fname_orig) {
     return score;
 }
 
-std::string scan_dir_for_fallback_engine(const std::string&) {
-    (void)score_candidate_engine_filename;
-    return "";
+std::string scan_dir_for_fallback_engine(const std::string& dir) {
+    const std::string scan_dir = dir.empty() ? "." : dir;
+    std::string best_path;
+    int best_score = -1;
+
+#if defined(_WIN32)
+    const std::string pattern = join_path(scan_dir, "*.exe");
+    WIN32_FIND_DATAA fd{};
+    HANDLE h = FindFirstFileA(pattern.c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                const std::string fname(fd.cFileName);
+                const int sc = score_candidate_engine_filename(fname);
+                if (sc > best_score) {
+                    best_score = sc;
+                    best_path  = join_path(scan_dir, fname);
+                }
+            }
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+#else
+    DIR* dp = opendir(scan_dir.c_str());
+    if (dp != nullptr) {
+        while (struct dirent* ent = readdir(dp)) {
+            const std::string fname(ent->d_name);
+            if (fname == "." || fname == "..") continue;
+            const int sc = score_candidate_engine_filename(fname);
+            if (sc <= best_score) continue;
+            const std::string full = join_path(scan_dir, fname);
+            struct stat st{};
+            if (stat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & S_IXUSR)) {
+                best_score = sc;
+                best_path  = full;
+            }
+        }
+        closedir(dp);
+    }
+#endif
+    return best_path;
 }
 
 } // namespace
@@ -167,8 +209,9 @@ std::string resolve_engine_executable_path(const std::string& requested_path) {
     const std::string direct = resolve_sibling_or_cwd_path(requested_path);
     if (file_exists_nonempty_path(direct)) return direct;
 
-    // If the user deleted `shogi_engine.exe` and dropped Suisho 5's `.exe` (`YaneuraOu-by-gcc.exe`, etc.)
-    // into the same folder without changing `ChildEnginePath` / `--engine`, auto-detect it seamlessly!
+    // If the user deleted `shogi_engine.exe` and dropped another USI Shogi engine `.exe`
+    // (`YaneuraOu-by-gcc.exe`, `Suisho5.exe`, `tsuyoura.exe`, etc.) into the same folder
+    // without changing `ChildEnginePath` / `--engine`, auto-detect it seamlessly!
     if (is_default_shogi_engine_name(requested_path)) {
         const std::string exe_dir = executable_directory();
         std::string found = scan_dir_for_fallback_engine(exe_dir);
@@ -241,7 +284,6 @@ void ExternalUsiEngine::parse_usi_option_line(const std::string& line) {
                 vstr += tok;
             }
             if (!vstr.empty()) meta.vars.push_back(vstr);
-            // Put back handling if loop stopped on keyword `var`
             while (tok == "var" && iss) {
                 vstr.clear();
                 while (iss >> tok && tok != "var" && tok != "min" && tok != "max") {
@@ -613,8 +655,6 @@ UsiEvalResult ExternalUsiEngine::run_search(
         return res;
     }
 
-    // Optional host-side wall-clock watchdog to guarantee strict <= 10s per self-play game
-    // regardless of how any third-party engine handles `go nodes` or `go movetime`.
     std::mutex              wd_mtx;
     std::condition_variable wd_cv;
     bool                    search_done = false;

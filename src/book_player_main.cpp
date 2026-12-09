@@ -15,10 +15,12 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <future>
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <string>
@@ -31,6 +33,10 @@ namespace {
 std::string to_lower_str(std::string s) {
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
+}
+
+std::string format_signed_cp(int cp) {
+    return (cp >= 0) ? ("+" + std::to_string(cp)) : std::to_string(cp);
 }
 
 int default_threads_count() {
@@ -57,22 +63,23 @@ uint64_t fresh_game_seed() {
 } // namespace
 
 // ============================================================
-// `winrate_book_player` - USI Win-Rate Book Minimax + Engine Proxy
+// `winrate_book_player` - USI Evaluation Book Minimax + External Engine Proxy
 //   Register THIS executable directly in ShogiGUI:
-//   1. Computes current `board.hash()`. If present in `winrate_book.db` with
-//      at least one recorded continuation, runs Black-winrate minimax search
-//      and plays the minimax move immediately.
-//   2. If not in `winrate_book.db` (or at a book leaf), delegates seamlessly
-//      to `ChildEnginePath` (`shogi_engine.exe`, Suisho 5, YaneuraOu, etc.).
+//   1. Checks whether current `board.hash()` is registered in the book DB file
+//      (with at least one recorded book continuation). If registered, runs
+//      in-DB minimax search over `(hash, black_eval)` and plays the optimal move.
+//   2. When the current position is NOT in the book DB (or reaches a book leaf),
+//      hands off seamlessly to another Shogi engine (`ChildEnginePath` / `--engine`:
+//      `shogi_engine.exe`, Suisho 5, TsuyouraOu, YaneuraOu, etc.).
 // ============================================================
-int main() {
+int main(int argc, char** argv) {
     std::ios::sync_with_stdio(false);
     std::cin.tie(nullptr);
 
     Zobrist::init();
 
     std::string book_file_opt          = "winrate_book.db";
-    int         book_minimax_depth     = 32;
+    int         book_minimax_depth     = 64;
     int         book_random_margin_cp  = 0;
     bool        auto_scale_threads_opt = true;
 
@@ -81,6 +88,23 @@ int main() {
 #else
     std::string child_engine_opt       = "./shogi_engine";
 #endif
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        auto next_str = [&]() -> std::string {
+            return (i + 1 < argc) ? std::string(argv[++i]) : "";
+        };
+        if (arg == "--book" || arg == "--db") {
+            book_file_opt = next_str();
+        } else if (arg == "--engine" || arg == "--child-engine") {
+            child_engine_opt = next_str();
+        } else if (arg == "--depth") {
+            try { book_minimax_depth = std::clamp(std::stoi(next_str()), 1, 256); } catch (...) {}
+        } else if (arg == "--margin-cp") {
+            try { book_random_margin_cp = std::clamp(std::stoi(next_str()), 0, 100); } catch (...) {}
+        }
+    }
+
     bool        child_own_book_opt     = false;
     int         child_threads_opt      = default_threads_count();
     int         child_hash_opt         = 256;
@@ -107,8 +131,22 @@ int main() {
     std::string last_position_cmd = "position startpos";
     uint64_t game_rng_seed = fresh_game_seed();
 
-    std::atomic<bool> proxy_searching{false};
-    std::thread go_thread;
+    std::atomic<bool>       proxy_searching{false};
+    std::atomic<bool>       book_ponder_waiting{false};
+    std::mutex              ponder_mtx;
+    std::condition_variable ponder_cv;
+    bool                    ponder_released = false;
+    std::thread             go_thread;
+
+    auto release_book_ponder = [&]() {
+        if (book_ponder_waiting.load(std::memory_order_relaxed)) {
+            {
+                std::lock_guard<std::mutex> lk(ponder_mtx);
+                ponder_released = true;
+            }
+            ponder_cv.notify_all();
+        }
+    };
 
     auto sync_child_threads = [&](uint64_t active_nodelimit) {
         if (!child_engine.is_running()) return;
@@ -125,11 +163,11 @@ int main() {
             const std::string resolved_book = resolve_sibling_or_cwd_path(book_file_opt);
             std::string b_err;
             if (book.load(resolved_book, &b_err)) {
-                std::cout << "info string [WinrateBook] Loaded " << book.size()
-                          << " entries from " << resolved_book << "\n";
+                std::cout << "info string [EvalBook] Loaded " << book.size()
+                          << " (hash,eval) entries from " << resolved_book << "\n";
             } else {
                 book.clear();
-                std::cout << "info string [WinrateBook] Book not loaded (" << b_err
+                std::cout << "info string [EvalBook] Book not loaded (" << b_err
                           << ") -> using ChildEnginePath directly\n";
             }
         }
@@ -162,16 +200,16 @@ int main() {
                     const std::string label = child_engine.engine_id_name().empty()
                         ? child_engine.exe_path()
                         : (child_engine.engine_id_name() + " (" + child_engine.exe_path() + ")");
-                    std::cout << "info string [WinrateBook] Connected child engine: " << label
+                    std::cout << "info string [EvalBook] Connected child engine: " << label
                               << " [threads=" << applied_child_threads
                               << ", hash_mb=" << child_hash_opt
                               << ", nodelimit=" << eff_nl << "]\n";
                 } else {
-                    std::cout << "info string [WinrateBook] WARNING: Child engine failed during isready: "
+                    std::cout << "info string [EvalBook] WARNING: Child engine failed during isready: "
                               << child_engine.exe_path() << "\n";
                 }
             } else {
-                std::cout << "info string [WinrateBook] WARNING: Child engine failed to start ("
+                std::cout << "info string [EvalBook] WARNING: Child engine failed to start ("
                           << c_err << ")\n";
             }
         } else {
@@ -189,7 +227,8 @@ int main() {
         iss >> cmd;
         if (cmd.empty()) continue;
 
-        if (go_thread.joinable() && cmd != "stop") {
+        if (go_thread.joinable() && cmd != "stop" && cmd != "ponderhit") {
+            release_book_ponder();
             if (proxy_searching.load(std::memory_order_relaxed)) {
                 child_engine.send_stop();
             }
@@ -197,7 +236,7 @@ int main() {
         }
 
         if (cmd == "usi") {
-            std::cout << "id name ShogiEngine_WinrateBook\n";
+            std::cout << "id name ShogiEngine_EvalBook\n";
             std::cout << "id author ShogiAI\n";
             std::cout << "option name BookFile type string default " << book_file_opt << "\n";
             std::cout << "option name BookMinimaxDepth type spin default " << book_minimax_depth << " min 1 max 256\n";
@@ -208,6 +247,7 @@ int main() {
             std::cout << "option name Threads type spin default " << child_threads_opt << " min 1 max 256\n";
             std::cout << "option name USI_Hash type spin default " << child_hash_opt << " min 4 max 65536\n";
             std::cout << "option name nodelimit type spin default 0 min 0 max 2147483647\n";
+            std::cout << "option name NodesLimit type spin default 0 min 0 max 2147483647\n";
             std::cout << "option name EvalDir type string default \n";
             std::cout << "option name EvalFile type string default \n";
             std::cout << "option name ProgressFile type string default \n";
@@ -344,21 +384,29 @@ int main() {
 
         } else if (cmd == "go") {
             uint64_t go_nodes = 0;
+            bool is_ponder_go = false;
+            bool is_mate_go   = false;
             {
                 std::string gtok;
                 while (iss >> gtok) {
-                    if (gtok == "nodes") iss >> go_nodes;
+                    if (gtok == "nodes")       iss >> go_nodes;
+                    else if (gtok == "ponder") is_ponder_go = true;
+                    else if (gtok == "mate")   is_mate_go   = true;
                 }
             }
             const uint64_t active_nl = (go_nodes > 0) ? go_nodes : get_configured_nodelimit();
             ensure_book_and_child_loaded(active_nl);
 
-            // 1. Compute current position Zobrist hash and run Black-winrate minimax over `winrate_book.db`
+            // 1. If not a dedicated `go mate` problem, check whether current board hash is in the DB
+            //    and run in-DB minimax search over `(hash, black_eval)`.
+            BookMinimaxResult bres{};
             const auto t0 = std::chrono::steady_clock::now();
-            Board book_board = board;
-            const uint64_t seed_for_turn = (book_random_margin_cp > 0) ? game_rng_seed : 0ULL;
-            const BookMinimaxResult bres = book.search_minimax(
-                book_board, book_minimax_depth, book_random_margin_cp, seed_for_turn);
+            if (!is_mate_go) {
+                Board book_board = board;
+                const uint64_t seed_for_turn = (book_random_margin_cp > 0) ? game_rng_seed : 0ULL;
+                bres = book.search_minimax(
+                    book_board, book_minimax_depth, book_random_margin_cp, seed_for_turn);
+            }
 
             if (bres.in_book && bres.best_move != MOVE_NONE) {
                 const int elapsed = std::max(1, static_cast<int>(
@@ -366,41 +414,58 @@ int main() {
                         std::chrono::steady_clock::now() - t0).count()));
                 const uint64_t nps = (bres.visited_nodes * 1000ULL) / static_cast<uint64_t>(elapsed);
 
-                std::ostringstream msg;
-                msg << std::fixed << std::setprecision(1)
-                    << "info string [WinrateBook HIT] move=" << move_to_usi(bres.best_move)
-                    << " black_wr=" << (bres.black_winrate * 100.0) << "%"
-                    << " stm_wr=" << (bres.stm_winrate * 100.0) << "%"
-                    << " (winrate=" << std::setprecision(4) << bres.black_winrate
-                    << ", minimax_depth=" << bres.reached_depth
-                    << ", book_nodes=" << bres.visited_nodes << ")";
-                std::cout << msg.str() << "\n";
+                auto emit_book_hit = [bres, elapsed, nps]() {
+                    std::cout << "info string [EvalBook HIT] move=" << move_to_usi(bres.best_move)
+                              << " black_eval=" << format_signed_cp(bres.black_eval)
+                              << " stm_eval=" << format_signed_cp(bres.stm_eval)
+                              << " (node_black_eval=" << format_signed_cp(bres.node_black_eval)
+                              << ", minimax_depth=" << bres.reached_depth
+                              << ", book_nodes=" << bres.visited_nodes << ")\n";
 
-                std::cout << "info depth " << bres.reached_depth
-                          << " seldepth " << bres.reached_depth
-                          << " time " << elapsed
-                          << " nodes " << bres.visited_nodes
-                          << " nps " << nps
-                          << " score cp " << bres.score_cp_stm
-                          << " pv";
-                for (Move pm : bres.pv) std::cout << ' ' << move_to_usi(pm);
-                std::cout << "\n";
-                std::cout << "bestmove " << move_to_usi(bres.best_move) << "\n";
-                std::cout.flush();
+                    std::cout << "info depth " << bres.reached_depth
+                              << " seldepth " << bres.reached_depth
+                              << " time " << elapsed
+                              << " nodes " << bres.visited_nodes
+                              << " nps " << nps
+                              << " score cp " << bres.score_cp_stm
+                              << " pv";
+                    for (Move pm : bres.pv) std::cout << ' ' << move_to_usi(pm);
+                    std::cout << "\n";
+                    std::cout << "bestmove " << move_to_usi(bres.best_move) << "\n";
+                    std::cout.flush();
+                };
+
+                if (!is_ponder_go) {
+                    emit_book_hit();
+                } else {
+                    {
+                        std::lock_guard<std::mutex> lk(ponder_mtx);
+                        ponder_released = false;
+                    }
+                    book_ponder_waiting.store(true, std::memory_order_relaxed);
+                    go_thread = std::thread([&, emit_book_hit]() {
+                        {
+                            std::unique_lock<std::mutex> lk(ponder_mtx);
+                            ponder_cv.wait(lk, [&]() { return ponder_released; });
+                        }
+                        book_ponder_waiting.store(false, std::memory_order_relaxed);
+                        emit_book_hit();
+                    });
+                }
                 continue;
             }
 
-            // 2. Out of book (or book leaf with 0 continuations): delegate to external Shogi engine
+            // 2. Out of book (or book leaf with 0 continuations): hand off to external Shogi engine
             const std::string engine_tag = child_engine.engine_id_name().empty()
                 ? child_engine.exe_path()
                 : child_engine.engine_id_name();
 
             if (bres.hash_present) {
-                std::cout << "info string [WinrateBook LEAF] node_black_wr="
-                          << std::fixed << std::setprecision(1) << (bres.node_black_wr * 100.0)
-                          << "% -> handing off to engine (" << engine_tag << ")\n";
+                std::cout << "info string [EvalBook LEAF] node_black_eval="
+                          << format_signed_cp(bres.node_black_eval)
+                          << " -> handing off to engine (" << engine_tag << ")\n";
             } else {
-                std::cout << "info string [WinrateBook OUT] out of book -> handing off to engine ("
+                std::cout << "info string [EvalBook OUT] out of book -> handing off to engine ("
                           << engine_tag << ")\n";
             }
             std::cout.flush();
@@ -420,7 +485,6 @@ int main() {
                 to_lower_str(line).find("searchmoves") == std::string::npos &&
                 to_lower_str(line).find("infinite") == std::string::npos &&
                 to_lower_str(line).find("mate") == std::string::npos) {
-                // Belt-and-suspenders: pass explicit `nodes <N>` on `go` in addition to `NodesLimit` option
                 child_engine.configure_node_limit(active_nl);
                 go_cmd_copy += " nodes " + std::to_string(active_nl);
             }
@@ -443,7 +507,16 @@ int main() {
             });
             fut.wait();
 
+        } else if (cmd == "ponderhit") {
+            if (book_ponder_waiting.load(std::memory_order_relaxed)) {
+                release_book_ponder();
+                if (go_thread.joinable()) go_thread.join();
+            } else if (proxy_searching.load(std::memory_order_relaxed)) {
+                child_engine.send_raw_line("ponderhit");
+            }
+
         } else if (cmd == "stop") {
+            release_book_ponder();
             if (proxy_searching.load(std::memory_order_relaxed)) {
                 child_engine.send_stop();
             }
@@ -455,6 +528,7 @@ int main() {
     }
 
     if (go_thread.joinable()) {
+        release_book_ponder();
         if (proxy_searching.load(std::memory_order_relaxed)) {
             child_engine.send_stop();
         }

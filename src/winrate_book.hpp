@@ -8,16 +8,18 @@
 #include <unordered_map>
 #include <vector>
 
+constexpr int BOOK_MATE_EVAL = 30000;
+
 struct BookMinimaxResult {
-    bool              in_book       = false; // true iff current hash is in DB AND has >=1 book continuation
-    bool              hash_present  = false; // true iff current hash itself exists in DB
-    Move              best_move     = MOVE_NONE;
-    double            black_winrate = 0.5;   // backed-up minimax Black winrate in [0.0, 1.0]
-    double            stm_winrate   = 0.5;   // backed-up minimax side-to-move winrate in [0.0, 1.0]
-    double            node_black_wr = 0.5;   // raw recorded Black winrate of current node
-    int               score_cp_stm  = 0;     // Ponanza-logit centipawn conversion for GUI graph
-    int               reached_depth = 0;
-    uint64_t          visited_nodes = 0;
+    bool              in_book         = false; // true iff current hash is in DB AND has >=1 book continuation
+    bool              hash_present    = false; // true iff current hash itself exists in DB
+    Move              best_move       = MOVE_NONE;
+    int               black_eval      = 0;     // backed-up minimax Black-perspective evaluation (cp)
+    int               stm_eval        = 0;     // backed-up minimax side-to-move evaluation (cp)
+    int               node_black_eval = 0;     // raw recorded Black-perspective evaluation of current node (cp)
+    int               score_cp_stm    = 0;     // side-to-move centipawn score for USI GUI graph
+    int               reached_depth   = 0;
+    uint64_t          visited_nodes   = 0;
     std::vector<Move> pv;
 };
 
@@ -111,12 +113,10 @@ inline Move select_diverse_greedy_move(
     return eligible[dist(rng)].move;
 }
 
-inline double cp_to_black_winrate(int black_cp) noexcept {
-    return 1.0 / (1.0 + std::exp(-static_cast<double>(black_cp) / 600.0));
-}
-
 // ============================================================================
-// WinrateBook: `(Zobrist hash, black_winrate)` Opening Book DB & Minimax Search
+// WinrateBook: `(Zobrist hash, black_eval)` Opening Book DB & Minimax Search
+//   (Class name preserved for drop-in build compatibility; stores 1-point
+//    Black-perspective centipawn evaluations computed at 12,800,000 nodes.)
 // ============================================================================
 class WinrateBook {
 public:
@@ -125,40 +125,37 @@ public:
     bool   empty() const { return table_.empty(); }
 
     bool     contains(uint64_t hash) const;
-    double   get_black_winrate(uint64_t hash, double fallback = 0.5) const;
+    int      get_black_eval(uint64_t hash, int fallback = 0) const;
     uint32_t get_sample_count(uint64_t hash) const;
 
-    // Set `(hash, black_winrate)` directly
-    void put(uint64_t hash, double black_winrate, uint32_t samples = 1);
+    // Set `(hash, black_eval)` directly (Black-perspective centipawns)
+    void put(uint64_t hash, int black_eval, uint32_t samples = 1);
 
-    // Running weighted average merge when re-evaluating an existing hash with new self-play games
-    double merge_selfplay_result(uint64_t hash, double new_black_winrate, uint32_t new_games);
+    // Weighted average merge when combining multiple evaluations of the same hash
+    int merge_eval_result(uint64_t hash, int new_black_eval, uint32_t weight = 1);
 
-    // Load `(hash, black_winrate)` entries from `winrate_book.db`
+    // Load `(hash, black_eval)` entries from DB file
     bool load(const std::string& path, std::string* err_out = nullptr);
 
-    // Atomically write the entire `(hash, black_winrate)` table to `path`
+    // Atomically write the entire `(hash, black_eval)` table to `path`
     bool save_atomic(const std::string& path, std::string* err_out = nullptr) const;
 
-    // Append a single `(hash, black_winrate)` record immediately for live crash durability
-    static bool append_record(const std::string& path, uint64_t hash, double black_winrate);
+    // Append a single `(hash, black_eval)` record immediately for live crash durability
+    static bool append_record(const std::string& path, uint64_t hash, int black_eval);
 
-    // Convert side-to-move winrate [0.0, 1.0] -> centipawns (`600 * ln(p / (1 - p))`)
-    static int winrate_to_cp(double stm_winrate);
-
-    // Minimax search over recorded `(hash, black_winrate)` entries in `table_`:
-    //   - BLACK maximizes `black_winrate`
-    //   - WHITE minimizes `black_winrate` (maximizes `1.0 - black_winrate`)
+    // Minimax search strictly within recorded `(hash, black_eval)` entries in `table_`:
+    //   - BLACK maximizes `black_eval`
+    //   - WHITE minimizes `black_eval` (maximizes `-black_eval`)
     // If `board.hash()` is not in `table_`, or has 0 legal continuations in `table_`,
     // returns `in_book = false` so `winrate_book_player` hands off to the external Shogi engine.
     BookMinimaxResult search_minimax(Board& board,
-                                     int max_depth = 32,
+                                     int max_depth = 64,
                                      int random_margin_cp = 0,
                                      uint64_t rng_seed = 0) const;
 
-    const std::unordered_map<uint64_t, double>& entries() const { return table_; }
+    const std::unordered_map<uint64_t, int>& entries() const { return table_; }
 
 private:
-    std::unordered_map<uint64_t, double>   table_;
+    std::unordered_map<uint64_t, int>      table_;
     std::unordered_map<uint64_t, uint32_t> sample_counts_;
 };
