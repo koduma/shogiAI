@@ -32,8 +32,8 @@
 namespace {
 
 int clamp_book_eval(long long v) noexcept {
-    if (v > BOOK_MATE_EVAL)  return BOOK_MATE_EVAL;
-    if (v < -BOOK_MATE_EVAL) return -BOOK_MATE_EVAL;
+    if (v > BOOK_RULE_MATE_EVAL)  return BOOK_RULE_MATE_EVAL;
+    if (v < -BOOK_RULE_MATE_EVAL) return -BOOK_RULE_MATE_EVAL;
     return static_cast<int>(v);
 }
 
@@ -256,15 +256,15 @@ bool is_better_minimax_move(bool is_black,
 MemoVal book_minimax_rec(MinimaxCtx& ctx, Board& board, int rem_depth, int ply_from_root) {
     ++ctx.visited_nodes;
     const uint64_t h = board.hash();
-    const int mate_here = BOOK_MATE_EVAL - std::min(999, ply_from_root);
+    const int rule_mate_here = BOOK_RULE_MATE_EVAL - std::min(999, ply_from_root);
 
     const RepetitionResult rep = board.repetition_result();
     if (rep == RepetitionResult::DRAW) {
         return {0, {}, true};
     } else if (rep == RepetitionResult::SIDE_TO_MOVE_WINS) {
-        return {board.side_to_move() == BLACK ? +mate_here : -mate_here, {}, true};
+        return {board.side_to_move() == BLACK ? +rule_mate_here : -rule_mate_here, {}, true};
     } else if (rep == RepetitionResult::SIDE_TO_MOVE_LOSES) {
-        return {board.side_to_move() == BLACK ? -mate_here : +mate_here, {}, true};
+        return {board.side_to_move() == BLACK ? -rule_mate_here : +rule_mate_here, {}, true};
     }
     if (std::find(ctx.path_stack.begin(), ctx.path_stack.end(), h) != ctx.path_stack.end()) {
         return {0, {}, true};
@@ -284,7 +284,7 @@ MemoVal book_minimax_rec(MinimaxCtx& ctx, Board& board, int rem_depth, int ply_f
     MoveList legal;
     generate_legal_moves(board, legal);
     if (legal.empty()) {
-        const int mate_beval = (board.side_to_move() == BLACK) ? -mate_here : +mate_here;
+        const int mate_beval = (board.side_to_move() == BLACK) ? -rule_mate_here : +rule_mate_here;
         return {mate_beval, {}, false};
     }
 
@@ -312,7 +312,7 @@ MemoVal book_minimax_rec(MinimaxCtx& ctx, Board& board, int rem_depth, int ply_f
 
     ctx.path_stack.push_back(h);
 
-    int  best_beval  = is_black ? -(BOOK_MATE_EVAL + 1) : +(BOOK_MATE_EVAL + 1);
+    int  best_beval  = is_black ? -(BOOK_RULE_MATE_EVAL + 1) : +(BOOK_RULE_MATE_EVAL + 1);
     int  best_imm    = best_beval;
     bool has_best    = false;
     bool any_tainted = false;

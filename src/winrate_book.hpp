@@ -8,7 +8,8 @@
 #include <unordered_map>
 #include <vector>
 
-constexpr int BOOK_MATE_EVAL = 30000;
+constexpr int BOOK_MATE_EVAL      = 30000; // DB decisive leaf value (+30000 when > +600, -30000 when < -600)
+constexpr int BOOK_RULE_MATE_EVAL = 32000; // On-board checkmate / perpetual-check rule outcome in minimax
 
 struct BookMinimaxResult {
     bool              in_book         = false; // true iff current hash is in DB AND has >=1 book continuation
@@ -115,8 +116,8 @@ inline Move select_diverse_greedy_move(
 
 // ============================================================================
 // WinrateBook: `(Zobrist hash, black_eval)` Opening Book DB & Minimax Search
-//   (Class name preserved for drop-in build compatibility; stores 1-point
-//    Black-perspective centipawn evaluations computed at 12,800,000 nodes.)
+//   (Class name preserved for drop-in build compatibility; stores
+//    Black-perspective centipawn evaluations and +-30000 decisive cutoffs.)
 // ============================================================================
 class WinrateBook {
 public:

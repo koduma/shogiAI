@@ -32,7 +32,8 @@
 
 namespace {
 
-constexpr uint64_t DEFAULT_12M8_NODES = 12'800'000ULL;
+constexpr uint64_t DEFAULT_12M8_NODES     = 12'800'000ULL;
+constexpr int      DEFAULT_CUTOFF_EVAL_CP = 600;
 
 struct GenConfig {
 #if defined(_WIN32)
@@ -47,29 +48,31 @@ struct GenConfig {
     int         fv_scale             = 0;
 
     // Diverse greedy self-play line generation controls:
-    //   1 self-play game at 12,800,000 nodes/ply directly yields `(hash, black_eval)`!
-    int         num_lines            = 20;                // number of diverse greedy self-play games per run
-    int         target_total_nodes   = 0;                 // optional target DB size (0 = run num_lines greedy games)
-    int         max_ply              = 50;                // max plies from startpos recorded per greedy self-play game
-    uint64_t    global_nodes         = DEFAULT_12M8_NODES; // 12,800,000 nodes per ply in the 1 greedy self-play game
-    int         eval_threshold_cp    = 0;                 // optional early line cutoff cp (0 = disabled)
+    //   1 self-play game at 12,800,000 nodes/ply directly yields `(hash, black_eval)`.
+    //   If `black_eval > +600` -> record `(hash, 30000)` and finish current line immediately.
+    //   If `black_eval < -600` -> record `(hash, -30000)` and finish current line immediately.
+    int         num_lines            = 20;                     // number of diverse greedy self-play games per run
+    int         target_total_nodes   = 0;                      // optional target DB size (0 = run num_lines greedy games)
+    int         max_ply              = 50;                     // max plies from startpos recorded per greedy self-play game
+    uint64_t    global_nodes         = DEFAULT_12M8_NODES;     // 12,800,000 nodes per ply in the 1 greedy self-play game
+    int         eval_threshold_cp    = DEFAULT_CUTOFF_EVAL_CP; // > +600 -> +30000 & stop line; < -600 -> -30000 & stop line
 
     // Greedy move diversity controls ("ensure move diversity even if slightly weaker")
-    int         diversity_candidates = 5;                 // top K moves considered at each ply
-    int         opening_margin_cp    = 35;                // max eval loss (cp) allowed in opening (ply < opening_plies)
-    int         midgame_margin_cp    = 20;                // max eval loss (cp) allowed after opening_plies
-    int         opening_plies        = 20;                // ply boundary between opening and midgame margin
-    double      novelty_bonus_cp     = 24.0;              // exploration bonus (cp) for unvisited/less-visited hashes
-    double      softmax_temp_cp      = 12.0;              // softmax temperature (cp) among eligible moves
+    int         diversity_candidates = 5;                      // top K moves considered at each ply
+    int         opening_margin_cp    = 35;                     // max eval drop (cp) allowed in opening (ply < opening_plies)
+    int         midgame_margin_cp    = 20;                     // max eval drop (cp) allowed after opening_plies
+    int         opening_plies        = 20;                     // ply boundary between opening and midgame margin
+    double      novelty_bonus_cp     = 24.0;                   // exploration bonus (cp) for unvisited/less-visited hashes
+    double      softmax_temp_cp      = 12.0;                   // softmax temperature (cp) among eligible moves
 
     // Worker / thread & persistence controls
-    int         workers              = 0;                 // 0 -> auto (1 process for MultiPV, CPU cores for non-MultiPV)
-    int         threads_per_worker   = 0;                 // 0 -> auto (CPU cores for MultiPV, 1 per worker for non-MultiPV)
+    int         workers              = 0;                      // 0 -> auto (1 process for MultiPV, CPU cores for non-MultiPV)
+    int         threads_per_worker   = 0;                      // 0 -> auto (CPU cores for MultiPV, 1 per worker for non-MultiPV)
     int         hash_mb_per_worker   = 256;
-    uint64_t    rng_seed             = 0;                 // 0 -> random hardware/clock seed
-    bool        reset_book           = false;             // start fresh from 0 entries (overwrite existing book)
-    bool        re_eval_existing     = false;             // overwrite existing hashes in DB when revisited
-    bool        stats_only           = false;             // print book diagnostics and exit
+    uint64_t    rng_seed             = 0;                      // 0 -> random hardware/clock seed
+    bool        reset_book           = false;                  // start fresh from 0 entries (overwrite existing book)
+    bool        re_eval_existing     = false;                  // overwrite existing hashes in DB when revisited
+    bool        stats_only           = false;                  // print book diagnostics and exit
 };
 
 std::string build_position_cmd(const std::vector<Move>& history) {
@@ -130,6 +133,24 @@ int child_eval_result_to_mover_cp(const UsiEvalResult& child_r) {
             : +(BOOK_MATE_EVAL - (dist + 1));
     }
     return -std::clamp(child_r.score_stm_cp, -(BOOK_MATE_EVAL - 1000), +(BOOK_MATE_EVAL - 1000));
+}
+
+// Apply decisive cutoff rule:
+//   - If `raw_black_eval > +threshold_cp` (e.g. > +600): map to `+30000` and signal line stop.
+//   - If `raw_black_eval < -threshold_cp` (e.g. < -600): map to `-30000` and signal line stop.
+int apply_decisive_cutoff(int raw_black_eval, int threshold_cp, bool& out_triggered) noexcept {
+    out_triggered = false;
+    if (threshold_cp > 0) {
+        if (raw_black_eval > threshold_cp) {
+            out_triggered = true;
+            return +BOOK_MATE_EVAL; // +30000
+        }
+        if (raw_black_eval < -threshold_cp) {
+            out_triggered = true;
+            return -BOOK_MATE_EVAL; // -30000
+        }
+    }
+    return raw_black_eval;
 }
 
 int watchdog_ms_for_nodes(uint64_t nodes) {
@@ -537,13 +558,13 @@ void print_usage(const char* prog) {
         << "  --target-nodes <N>      Keep running greedy self-play games until DB reaches N total positions (0 = use --lines)\n"
         << "  --max-ply <N>           Max plies from startpos per greedy self-play game (default: 50)\n"
         << "  --global-nodes <N>      Global evaluation search nodes per ply in self-play (alias: --nodes, default: 12800000)\n"
+        << "  --threshold <cp>        Decisive cutoff cp: > +cp records +30000 & ends line; < -cp records -30000 & ends line (default: 600; 0 = disabled)\n"
         << "  --diversity-cp <cp>     Max eval drop (cp) allowed for opening move diversity (default: 35; 0 = pure best)\n"
         << "  --midgame-margin <cp>   Max eval drop (cp) allowed after --opening-plies (default: 20)\n"
         << "  --opening-plies <N>     Ply threshold for --diversity-cp vs --midgame-margin (default: 20)\n"
         << "  --candidates <K>        Max candidate moves evaluated per greedy ply (default: 5)\n"
         << "  --novelty-cp <cp>       Exploration bonus in cp for unvisited branches within margin (default: 24)\n"
         << "  --temp-cp <cp>          Softmax temperature in cp among near-best moves (default: 12)\n"
-        << "  --threshold <cp>        Optional early decisive line cutoff cp (default: 0 = disabled)\n"
         << "  --re-eval               Overwrite existing DB hashes with the new global evaluation when revisited\n"
         << "  --workers <W>           Parallel child engine processes for non-MultiPV engines (default: auto)\n"
         << "  --threads <T>           Threads per engine process (default: CPU cores for MultiPV, 1 per worker otherwise)\n"
@@ -653,8 +674,26 @@ int main(int argc, char** argv) {
     } else if (file_exists_nonempty_path(cfg.book_path)) {
         std::string err;
         if (book.load(cfg.book_path, &err)) {
+            std::vector<std::pair<uint64_t, int>> to_upgrade;
             for (const auto& kv : book.entries()) {
                 visit_counts[kv.first] = 1u;
+                if (cfg.eval_threshold_cp > 0) {
+                    if (kv.second > cfg.eval_threshold_cp && kv.second != +BOOK_MATE_EVAL) {
+                        to_upgrade.push_back({kv.first, +BOOK_MATE_EVAL});
+                    } else if (kv.second < -cfg.eval_threshold_cp && kv.second != -BOOK_MATE_EVAL) {
+                        to_upgrade.push_back({kv.first, -BOOK_MATE_EVAL});
+                    }
+                }
+            }
+            if (!to_upgrade.empty()) {
+                for (const auto& up : to_upgrade) {
+                    book.put(up.first, up.second, 1u);
+                }
+                std::string save_err;
+                book.save_atomic(cfg.book_path, &save_err);
+                std::cout << "[BookGen] Upgraded " << to_upgrade.size()
+                          << " existing entry/entries exceeding +-" << cfg.eval_threshold_cp
+                          << " cp to +-30000.\n";
             }
             print_book_diagnostics(book, "Loaded Existing Book (" + cfg.book_path + ")");
         }
@@ -742,6 +781,7 @@ int main(int argc, char** argv) {
               << (cfg.target_total_nodes > 0 ? (" (target_nodes=" + std::to_string(cfg.target_total_nodes) + ")") : "")
               << ", max_ply=" << cfg.max_ply
               << ", global_nodes=" << cfg.global_nodes
+              << ", cutoff_cp=" << (cfg.eval_threshold_cp > 0 ? ("+-" + std::to_string(cfg.eval_threshold_cp) + " -> +-30000") : "disabled")
               << ", diversity_cp=" << cfg.opening_margin_cp << "/" << cfg.midgame_margin_cp << "\n";
     std::cout.flush();
 
@@ -783,11 +823,14 @@ int main(int argc, char** argv) {
         size_t line_skipped     = 0;
 
         auto record_position_live = [&](int ply_idx, Move move_into_pos, uint64_t pos_hash,
-                                        int black_eval, int depth, uint64_t nodes, int elapsed_ms) -> bool {
+                                        int black_eval, int depth, uint64_t nodes, int elapsed_ms,
+                                        bool force_decisive_update = false, int raw_before_cutoff = 0) -> bool {
             const bool already_in_db = book.contains(pos_hash);
             if (already_in_db && !cfg.re_eval_existing) {
-                ++line_skipped;
-                return true;
+                if (!(force_decisive_update && book.get_black_eval(pos_hash) != black_eval)) {
+                    ++line_skipped;
+                    return true;
+                }
             }
             if (!already_in_db && cfg.target_total_nodes > 0 &&
                 book.size() >= static_cast<size_t>(cfg.target_total_nodes)) {
@@ -805,8 +848,12 @@ int main(int argc, char** argv) {
                       << std::setw(8) << mv_label
                       << " | hash=0x" << std::hex << std::setw(16) << std::setfill('0') << pos_hash
                       << std::dec << std::setfill(' ')
-                      << " | black_eval=" << std::setw(6) << format_signed_cp(black_eval)
-                      << " (depth=" << depth
+                      << " | black_eval=" << std::setw(6) << format_signed_cp(black_eval);
+            if (force_decisive_update) {
+                std::cout << " [cutoff raw=" << format_signed_cp(raw_before_cutoff)
+                          << " -> end Line " << line_no << "]";
+            }
+            std::cout << " (depth=" << depth
                       << ", nodes=" << nodes
                       << ", " << elapsed_ms << " ms) [DB=" << book.size() << "]\n";
             std::cout.flush();
@@ -842,6 +889,23 @@ int main(int argc, char** argv) {
                 break;
             }
 
+            // If transposing into a hash already marked as a +-30000 cutoff leaf in DB, end this line immediately
+            if (!cfg.re_eval_existing && cfg.eval_threshold_cp > 0 && book.contains(cur_hash)) {
+                const int cached_ev = book.get_black_eval(cur_hash);
+                if (cached_ev >= BOOK_MATE_EVAL || cached_ev <= -BOOK_MATE_EVAL) {
+                    ++line_skipped;
+                    std::cout << "  [Line " << std::setw(2) << line_no
+                              << " | Ply " << std::setw(2) << ply << "/" << cfg.max_ply << "] "
+                              << "reached cached cutoff hash=0x"
+                              << std::hex << std::setw(16) << std::setfill('0') << cur_hash
+                              << std::dec << std::setfill(' ')
+                              << " (" << format_signed_cp(cached_ev) << ") -> ending Line "
+                              << line_no << "\n";
+                    std::cout.flush();
+                    break;
+                }
+            }
+
             // 2. Run 12,800,000-node global search at `b` -> yields BOTH `cur_hash`'s evaluation
             //    AND diverse greedy candidate evaluations for the next move!
             const GlobalPlyEval geval = evaluate_global_ply(
@@ -862,10 +926,20 @@ int main(int argc, char** argv) {
                 break;
             }
 
-            const int cur_black_eval = (stm == BLACK) ? geval.root_stm_cp : -geval.root_stm_cp;
-            if (!record_position_live(ply, prev_move, cur_hash, cur_black_eval,
-                                      geval.reached_depth, geval.searched_nodes, ply_ms)) {
+            const int raw_cur_black_eval = (stm == BLACK) ? geval.root_stm_cp : -geval.root_stm_cp;
+            bool cur_cutoff = false;
+            const int stored_cur_black_eval = apply_decisive_cutoff(
+                raw_cur_black_eval, cfg.eval_threshold_cp, cur_cutoff);
+
+            if (!record_position_live(ply, prev_move, cur_hash, stored_cur_black_eval,
+                                      geval.reached_depth, geval.searched_nodes, ply_ms,
+                                      cur_cutoff, raw_cur_black_eval)) {
                 target_reached = true;
+                break;
+            }
+            // If `raw_cur_black_eval > +600` (recorded +30000) or `< -600` (recorded -30000),
+            // terminate `line x` right here and move on to `line x + 1`!
+            if (cur_cutoff) {
                 break;
             }
             if (cfg.target_total_nodes > 0 &&
@@ -887,7 +961,7 @@ int main(int argc, char** argv) {
             for (const auto& cm : geval.candidates) {
                 if (cm.move == chosen) { chosen_mover_cp = cm.mover_cp; break; }
             }
-            const int chosen_child_black_eval = (stm == BLACK) ? chosen_mover_cp : -chosen_mover_cp;
+            const int raw_child_black_eval = (stm == BLACK) ? chosen_mover_cp : -chosen_mover_cp;
 
             b.do_move(chosen);
             hist.push_back(chosen);
@@ -896,37 +970,40 @@ int main(int argc, char** argv) {
             episode_seen.insert(next_h);
             visit_counts[next_h] += 1u;
 
+            bool child_cutoff = false;
+            const int stored_child_black_eval = apply_decisive_cutoff(
+                raw_child_black_eval, cfg.eval_threshold_cp, child_cutoff);
             const bool is_last_ply = (ply + 1 >= cfg.max_ply);
-            const bool hit_cutoff  = (cfg.eval_threshold_cp > 0 &&
-                                      std::abs(chosen_child_black_eval) >= cfg.eval_threshold_cp);
 
-            // 4. If the self-play game ends at `next_h` (reached `max_ply` or `threshold`),
-            //    record `next_h` directly using the 12.8M-node `chosen_child_black_eval`
-            //    (or exact rule-terminal score) with ZERO extra search!
-            if (is_last_ply || hit_cutoff) {
-                int leaf_beval = chosen_child_black_eval;
+            // 4. If the chosen move's Black evaluation exceeds +600 / falls below -600
+            //    (or `max_ply` is reached), record `next_h` (with +-30000 on cutoff)
+            //    and immediately finish `line x` to start the next line!
+            if (child_cutoff || is_last_ply) {
+                int leaf_beval = stored_child_black_eval;
                 int leaf_depth = std::max(0, geval.reached_depth - 1);
                 uint64_t leaf_nodes = geval.searched_nodes;
+                bool is_rule_term = false;
 
                 const RepetitionResult next_rep = b.repetition_result();
                 if (next_rep == RepetitionResult::DRAW) {
-                    leaf_beval = 0; leaf_depth = 0; leaf_nodes = 0;
+                    leaf_beval = 0; leaf_depth = 0; leaf_nodes = 0; is_rule_term = true;
                 } else if (next_rep == RepetitionResult::SIDE_TO_MOVE_WINS) {
                     leaf_beval = (b.side_to_move() == BLACK) ? +BOOK_MATE_EVAL : -BOOK_MATE_EVAL;
-                    leaf_depth = 0; leaf_nodes = 0;
+                    leaf_depth = 0; leaf_nodes = 0; is_rule_term = true;
                 } else if (next_rep == RepetitionResult::SIDE_TO_MOVE_LOSES) {
                     leaf_beval = (b.side_to_move() == BLACK) ? -BOOK_MATE_EVAL : +BOOK_MATE_EVAL;
-                    leaf_depth = 0; leaf_nodes = 0;
+                    leaf_depth = 0; leaf_nodes = 0; is_rule_term = true;
                 } else {
                     MoveList next_legal;
                     generate_legal_moves(b, next_legal);
                     if (next_legal.empty()) {
                         leaf_beval = (b.side_to_move() == BLACK) ? -BOOK_MATE_EVAL : +BOOK_MATE_EVAL;
-                        leaf_depth = 0; leaf_nodes = 0;
+                        leaf_depth = 0; leaf_nodes = 0; is_rule_term = true;
                     }
                 }
 
-                record_position_live(ply + 1, chosen, next_h, leaf_beval, leaf_depth, leaf_nodes, 0);
+                record_position_live(ply + 1, chosen, next_h, leaf_beval, leaf_depth, leaf_nodes, 0,
+                                     child_cutoff && !is_rule_term, raw_child_black_eval);
                 break;
             }
         }
