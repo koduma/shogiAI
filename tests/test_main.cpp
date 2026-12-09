@@ -1432,8 +1432,8 @@ static void test_winrate_book_db_and_minimax() {
     root.undo_move(m_8c8d);
     root.undo_move(m_7g7f);
 
-    // Branch B: 2g2f -> White can choose 3c3d (black_eval +70) or 8c8d (black_eval +240)
-    //   White minimizes black_eval -> White picks 3c3d (+70) -> backed-up value of 2g2f is +70!
+    // Branch B: 2g2f -> White can choose 3c3d (black_eval +70) or 8c8d (black_eval +30000, >+600 cutoff leaf!)
+    //   White minimizes black_eval -> White avoids +30000 and picks 3c3d (+70) -> backed-up value of 2g2f is +70!
     //   At root, Black maximizes black_eval: max(+25 [7g7f], +70 [2g2f]) = +70 -> Black picks 2g2f!
     root.do_move(m_2g2f);
     const uint64_t h_2g2f = root.hash();
@@ -1452,7 +1452,7 @@ static void test_winrate_book_db_and_minimax() {
     book.put(h_7g7f_8c8d, 25);
     book.put(h_2g2f,      52);
     book.put(h_2g2f_3c3d, 70);
-    book.put(h_2g2f_8c8d, 240);
+    book.put(h_2g2f_8c8d, 30000);
 
     const std::string tmp_db = "test_tmp_eval_book.db";
     std::string err;
@@ -1504,7 +1504,7 @@ static void test_winrate_book_db_and_minimax() {
         const BookMinimaxResult r = loaded.search_minimax(b, 16);
         CHECK(r.hash_present);
         CHECK(!r.in_book);
-        CHECK_EQ(r.node_black_eval, 240);
+        CHECK_EQ(r.node_black_eval, 30000);
     }
 
     // 4. Out-of-book position (`1g1f`): `hash_present == false` and `in_book == false`
