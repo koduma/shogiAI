@@ -51,11 +51,11 @@ target_compile_definitions(shogi_core PRIVATE SHOGIAI_SOURCE_DIR="${CMAKE_SOURCE
 add_executable(shogi_engine src/main.cpp)
 target_link_libraries(shogi_engine PRIVATE shogi_core Threads::Threads)
 
-# ---- 2. Win-Rate Opening Book Generator (Diverse Greedy Self-Play + 50 Rollouts/Ply) ----
+# ---- 2. Evaluation Opening Book Generator (Single-Pass 12.8M Diverse Greedy Self-Play -> (hash, black_eval) DB) ----
 add_executable(winrate_book_gen src/book_gen_main.cpp)
 target_link_libraries(winrate_book_gen PRIVATE shogi_core Threads::Threads)
 
-# ---- 3. Win-Rate Opening Book USI Player / Proxy Engine (for ShogiGUI) ----
+# ---- 3. Evaluation Opening Book USI Minimax Player / External Engine Proxy (for ShogiGUI) ----
 add_executable(winrate_book_player src/book_player_main.cpp)
 target_link_libraries(winrate_book_player PRIVATE shogi_core Threads::Threads)
 
