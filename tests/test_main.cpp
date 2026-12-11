@@ -1656,6 +1656,93 @@ static void test_elo_stats_and_confidence_intervals() {
     }
 }
 
+
+static void test_asymmetric_repertoire_book_isolation_and_minimax() {
+    Board b;
+    b.set_startpos();
+    const uint64_t h_root = b.hash();
+
+    const Move m_2g2f = usi_to_move("2g2f"); // Sente pure-best move (+45 cp)
+    const Move m_6g6f = usi_to_move("6g6f"); // Opponent-diversity move explored for Gote (-35 cp, with phantom +30000 tail!)
+    const Move m_8c8d = usi_to_move("8c8d"); // Gote pure-best reply vs 6g6f (-140 cp Black POV = +140 cp Gote POV)
+    const Move m_1c1d = usi_to_move("1c1d"); // Opponent blunder in phantom tail (+30000 Black POV)
+
+    b.do_move(m_2g2f);
+    const uint64_t h_2g2f = b.hash();
+    b.undo_move(m_2g2f);
+
+    b.do_move(m_6g6f);
+    const uint64_t h_6g6f = b.hash();
+    b.do_move(m_8c8d);
+    const uint64_t h_6g6f_8c8d = b.hash();
+    b.undo_move(m_8c8d);
+    b.do_move(m_1c1d);
+    const uint64_t h_6g6f_1c1d = b.hash();
+    b.undo_move(m_1c1d);
+    b.undo_move(m_6g6f);
+
+    WinrateBook book;
+    book.put(h_root,      38,    1, BOOK_REP_BOTH);
+    book.put(h_2g2f,      45,    1, BOOK_REP_SENTE); // Blessed for Sente!
+    book.put(h_6g6f,      -35,   1, BOOK_REP_NONE);  // Opponent-only (`O`): NOT blessed for Sente!
+    book.put(h_6g6f_8c8d, -140,  1, BOOK_REP_GOTE);  // Blessed for Gote!
+    book.put(h_6g6f_1c1d, 30000, 1, BOOK_REP_NONE);  // Phantom +30000 opponent blunder!
+
+    // 1. Save, append-upgrade, and reload round-trip check
+    const std::string tmp_db = "test_tmp_asym_rep_book.db";
+    std::string err;
+    CHECK(book.save_atomic(tmp_db, &err));
+    WinrateBook loaded;
+    CHECK(loaded.load(tmp_db, &err));
+    CHECK_EQ(loaded.get_rep_mask(h_2g2f), BOOK_REP_SENTE);
+    CHECK_EQ(loaded.get_rep_mask(h_6g6f), BOOK_REP_NONE);
+    CHECK_EQ(loaded.get_rep_mask(h_6g6f_8c8d), BOOK_REP_GOTE);
+
+    // Verify Sente at root NEVER gets lured into `6g6f` (even if 6g6f had a +30000 child),
+    // strictly choosing Sente-blessed `2g2f` (+45 cp)!
+    {
+        Board root;
+        root.set_startpos();
+        const BookMinimaxResult r = loaded.search_minimax(root, 200);
+        CHECK(r.in_book);
+        CHECK_EQ(r.best_move, m_2g2f);
+        CHECK_EQ(r.black_eval, 45);
+    }
+
+    // 2. When playing as Gote after opponent plays `6g6f`:
+    //    Gote strictly chooses Gote-blessed `8c8d` (-140 Black POV = +140 Gote stm_eval) and ignores `O`-only `1c1d`!
+    {
+        Board gpos;
+        gpos.set_startpos();
+        gpos.do_move(m_6g6f);
+        const BookMinimaxResult r = loaded.search_minimax(gpos, 200);
+        CHECK(r.in_book);
+        CHECK_EQ(r.best_move, m_8c8d);
+        CHECK_EQ(r.black_eval, -140);
+        CHECK_EQ(r.stm_eval, +140);
+    }
+
+    // 3. If Sente somehow lands on `after 6g6f -> 8c8d` where 0 Sente-blessed moves exist,
+    //    `hash_present == true` and `in_book == false` so player hands off cleanly to external engine!
+    {
+        Board leaf_pos;
+        leaf_pos.set_startpos();
+        leaf_pos.do_move(m_6g6f);
+        leaf_pos.do_move(m_8c8d);
+        const BookMinimaxResult r = loaded.search_minimax(leaf_pos, 200);
+        CHECK(r.hash_present);
+        CHECK(!r.in_book);
+    }
+
+    // 4. Verify append-log bitwise-OR upgrade (`O` upgraded to `S` is preserved across reload)
+    CHECK(WinrateBook::append_record(tmp_db, h_6g6f, -35, BOOK_REP_SENTE));
+    CHECK(WinrateBook::append_record(tmp_db, h_6g6f, -35, BOOK_REP_NONE)); // subsequent O visit must NOT erase S!
+    WinrateBook reloaded;
+    CHECK(reloaded.load(tmp_db, &err));
+    CHECK_EQ(reloaded.get_rep_mask(h_6g6f), BOOK_REP_SENTE);
+    std::remove(tmp_db.c_str());
+}
+
 static void test_real_nnue_if_present() {
     if (get_eval_family() != EvalFamily::SFNN_NNUE) return;
     Board b;
@@ -1739,6 +1826,7 @@ int main() {
     test_greedy_diverse_move_selection();
     test_winrate_book_merge_and_append_format();
     test_elo_stats_and_confidence_intervals();
+    test_asymmetric_repertoire_book_isolation_and_minimax();
 
     std::cout << "\n=== Test results: "
               << g_pass << " passed, "
