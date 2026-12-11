@@ -35,7 +35,7 @@ else()
     endif()
 endif()
 
-# ---- Engine library (shared between engine, book tools, and tests) ----
+# ---- Engine library (shared between engine, book tools, benchmark, and tests) ----
 add_library(shogi_core STATIC
     src/board.cpp
     src/movegen.cpp
@@ -58,6 +58,10 @@ target_link_libraries(winrate_book_gen PRIVATE shogi_core Threads::Threads)
 # ---- 3. Evaluation Opening Book USI Minimax Player / External Engine Proxy (for ShogiGUI) ----
 add_executable(winrate_book_player src/book_player_main.cpp)
 target_link_libraries(winrate_book_player PRIVATE shogi_core Threads::Threads)
+
+# ---- 4. Diversity Margin Elo & 95% CI Benchmark Tool (`--diversity-cp x --midgame-margin y` vs Base Engine) ----
+add_executable(diversity_bench src/diversity_bench_main.cpp)
+target_link_libraries(diversity_bench PRIVATE shogi_core Threads::Threads)
 
 # ---- Tests ----
 add_executable(shogi_tests tests/test_main.cpp)
