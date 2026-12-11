@@ -79,7 +79,7 @@ int main(int argc, char** argv) {
     Zobrist::init();
 
     std::string book_file_opt          = "winrate_book.db";
-    int         book_minimax_depth     = 64;
+    int         book_minimax_depth     = DEFAULT_BOOK_MINIMAX_DEPTH;
     int         book_random_margin_cp  = 0;
     bool        auto_scale_threads_opt = true;
 
@@ -99,7 +99,7 @@ int main(int argc, char** argv) {
         } else if (arg == "--engine" || arg == "--child-engine") {
             child_engine_opt = next_str();
         } else if (arg == "--depth") {
-            try { book_minimax_depth = std::clamp(std::stoi(next_str()), 1, 256); } catch (...) {}
+            try { book_minimax_depth = std::clamp(std::stoi(next_str()), 1, 512); } catch (...) {}
         } else if (arg == "--margin-cp") {
             try { book_random_margin_cp = std::clamp(std::stoi(next_str()), 0, 100); } catch (...) {}
         }
@@ -239,7 +239,7 @@ int main(int argc, char** argv) {
             std::cout << "id name ShogiEngine_EvalBook\n";
             std::cout << "id author ShogiAI\n";
             std::cout << "option name BookFile type string default " << book_file_opt << "\n";
-            std::cout << "option name BookMinimaxDepth type spin default " << book_minimax_depth << " min 1 max 256\n";
+            std::cout << "option name BookMinimaxDepth type spin default " << book_minimax_depth << " min 1 max 512\n";
             std::cout << "option name BookRandomMarginCp type spin default " << book_random_margin_cp << " min 0 max 100\n";
             std::cout << "option name AutoScaleThreadsOnNodeLimit type check default true\n";
             std::cout << "option name ChildEnginePath type string default " << child_engine_opt << "\n";
@@ -276,7 +276,7 @@ int main(int argc, char** argv) {
                 book_file_opt = value;
                 book_dirty    = true;
             } else if (lname == "bookminimaxdepth" && !value.empty()) {
-                try { book_minimax_depth = std::clamp(std::stoi(value), 1, 256); } catch (...) {}
+                try { book_minimax_depth = std::clamp(std::stoi(value), 1, 512); } catch (...) {}
             } else if (lname == "bookrandommargincp" && !value.empty()) {
                 try { book_random_margin_cp = std::clamp(std::stoi(value), 0, 100); } catch (...) {}
             } else if (lname == "autoscalethreadsonnodelimit") {

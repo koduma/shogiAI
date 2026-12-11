@@ -235,12 +235,14 @@ GlobalPlyEval evaluate_global_ply(
     if (want_k >= 2 && total_legal > 1 && main_eng.has_option("MultiPV")) {
         const int mpv = std::min<int>(static_cast<int>(total_legal), want_k);
         if (main_eng.set_option_if_supported("MultiPV", std::to_string(mpv))) {
+            main_eng.set_option_if_supported("PvInterval", "0");
             main_eng.ensure_ready();
 
             struct MpvSlot {
                 int  depth    = -1;
                 Move move     = MOVE_NONE;
                 int  mover_cp = -BOOK_MATE_EVAL;
+                bool is_exact = false;
             };
             std::unordered_map<int, MpvSlot> mpv_map;
 
@@ -257,6 +259,7 @@ GlobalPlyEval evaluate_global_ply(
                     int cur_mpv = 1;
                     int cur_depth = 0;
                     bool has_sc = false;
+                    bool is_bound = false;
                     int sc_cp = 0;
                     std::string first_pv;
 
@@ -292,6 +295,8 @@ GlobalPlyEval evaluate_global_ply(
                                     }
                                 }
                             }
+                        } else if (tok == "lowerbound" || tok == "upperbound") {
+                            is_bound = true;
                         } else if (tok == "pv") {
                             iss >> first_pv;
                             break;
@@ -301,8 +306,10 @@ GlobalPlyEval evaluate_global_ply(
                         const Move pm = usi_to_move(first_pv);
                         if (pm != MOVE_NONE && is_move_legal(b, pm, b.in_check())) {
                             auto& slot = mpv_map[cur_mpv];
-                            if (cur_depth >= slot.depth) {
-                                slot = MpvSlot{cur_depth, pm, sc_cp};
+                            const bool exact = !is_bound;
+                            if (cur_depth > slot.depth ||
+                                (cur_depth == slot.depth && (exact || !slot.is_exact))) {
+                                slot = MpvSlot{cur_depth, pm, sc_cp, exact};
                             }
                         }
                     }
@@ -511,7 +518,7 @@ void print_book_diagnostics(const WinrateBook& book, const std::string& label) {
 
     Board root;
     root.set_startpos();
-    const BookMinimaxResult root_mm = book.search_minimax(root, 64);
+    const BookMinimaxResult root_mm = book.search_minimax(root, DEFAULT_BOOK_MINIMAX_DEPTH);
     if (root_mm.in_book && root_mm.best_move != MOVE_NONE) {
         std::cout << "  [Sente Root Minimax Best] " << move_to_usi(root_mm.best_move)
                   << " (black_eval=" << format_signed_cp(root_mm.black_eval)
@@ -532,7 +539,7 @@ void print_book_diagnostics(const WinrateBook& book, const std::string& label) {
         Board b;
         b.set_startpos();
         b.do_move(usi_to_move(m_usi));
-        const BookMinimaxResult gr = book.search_minimax(b, 64);
+        const BookMinimaxResult gr = book.search_minimax(b, DEFAULT_BOOK_MINIMAX_DEPTH);
         if (gr.in_book && gr.best_move != MOVE_NONE) {
             ++gote_covered;
             std::cout << "    vs B:" << m_usi << " -> W:" << move_to_usi(gr.best_move)
@@ -582,7 +589,8 @@ void print_usage(const char* prog) {
 int main(int argc, char** argv) {
     Zobrist::init();
     GenConfig cfg;
-    bool global_nodes_explicit = false;
+    bool global_nodes_explicit   = false;
+    bool midgame_margin_explicit = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -614,7 +622,7 @@ int main(int argc, char** argv) {
                       << "' (recording (hash, black_eval) directly from global self-play at "
                       << cfg.global_nodes << " nodes/ply).\n";
         } else if (arg == "--diversity-cp")                         cfg.opening_margin_cp = std::max(0, std::stoi(next_str()));
-        else if (arg == "--midgame-margin")                         cfg.midgame_margin_cp = std::max(0, std::stoi(next_str()));
+        else if (arg == "--midgame-margin")                         { cfg.midgame_margin_cp = std::max(0, std::stoi(next_str())); midgame_margin_explicit = true; }
         else if (arg == "--opening-plies")                          cfg.opening_plies = std::max(0, std::stoi(next_str()));
         else if (arg == "--candidates")                             cfg.diversity_candidates = std::clamp(std::stoi(next_str()), 1, 20);
         else if (arg == "--novelty-cp")                             cfg.novelty_bonus_cp = std::max(0.0, std::stod(next_str()));
@@ -637,7 +645,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (cfg.opening_margin_cp == 0) {
+    if (cfg.opening_margin_cp == 0 && !midgame_margin_explicit) {
         cfg.midgame_margin_cp = 0;
     }
 
@@ -729,7 +737,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    const bool single_process_mode = first_eng->has_option("MultiPV") || (cfg.opening_margin_cp == 0);
+    const bool single_process_mode = first_eng->has_option("MultiPV") || (cfg.opening_margin_cp == 0 && cfg.midgame_margin_cp == 0);
     int actual_workers = 1;
     int actual_threads = 1;
     if (single_process_mode) {
@@ -788,7 +796,7 @@ int main(int argc, char** argv) {
     GreedyDiversityConfig div_cfg;
     div_cfg.max_candidates    = cfg.diversity_candidates;
     div_cfg.opening_margin_cp = cfg.opening_margin_cp;
-    div_cfg.midgame_margin_cp = cfg.opening_margin_cp == 0 ? 0 : cfg.midgame_margin_cp;
+    div_cfg.midgame_margin_cp = cfg.midgame_margin_cp;
     div_cfg.opening_plies     = cfg.opening_plies;
     div_cfg.novelty_bonus_cp  = cfg.novelty_bonus_cp;
     div_cfg.softmax_temp_cp   = cfg.softmax_temp_cp;

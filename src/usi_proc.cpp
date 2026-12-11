@@ -61,6 +61,7 @@ int score_candidate_engine_filename(const std::string& fname_orig) {
     // Never pick our own book tools, test binaries, or installers!
     if (f.find("winrate_book_player") != std::string::npos) return -1;
     if (f.find("winrate_book_gen") != std::string::npos)    return -1;
+    if (f.find("diversity_bench") != std::string::npos)     return -1;
     if (f.find("shogi_tests") != std::string::npos)         return -1;
     if (f.find("unins") == 0 || f.find("setup") == 0 || f.find("vc_redist") == 0) return -1;
 
@@ -76,7 +77,9 @@ int score_candidate_engine_filename(const std::string& fname_orig) {
         f.find("tsuyoura") != std::string::npos ||
         f.find("tuyo") != std::string::npos ||
         fname_orig.find("\xE6\xB0\xB4\xE5\x8C\xA0") != std::string::npos ||
-        fname_orig.find("\x90\x85\x8F\xBA") != std::string::npos) score += 100;
+        fname_orig.find("\x90\x85\x8F\xBA") != std::string::npos ||
+        fname_orig.find("\xE3\x81\xA4\xE3\x82\x88\xE3\x81\x86\xE3\x82\x89") != std::string::npos ||
+        fname_orig.find("\x82\xC2\x82\xE6\x82\xA4\x82\xE7") != std::string::npos) score += 100;
     if (f.find("yaneura") != std::string::npos)  score += 90;
     if (f.find("fukaura") != std::string::npos)  score += 80;
     if (f.find("kristall") != std::string::npos) score += 75;
@@ -133,8 +136,31 @@ std::string scan_dir_for_fallback_engine(const std::string& dir) {
 
 } // namespace
 
+namespace {
+size_t find_last_path_sep_safe(const std::string& path) {
+#if defined(_WIN32)
+    // Skip CP932 (Shift-JIS) 2-byte lead+trail pairs so trail byte 0x5C ('\\' in 'ソ','表','能')
+    // is never mistaken for a directory separator on Japanese Windows.
+    size_t last_sep = std::string::npos;
+    for (size_t i = 0; i < path.size(); ++i) {
+        const unsigned char b = static_cast<unsigned char>(path[i]);
+        if ((b >= 0x81 && b <= 0x9F) || (b >= 0xE0 && b <= 0xFC)) {
+            if (i + 1 < path.size()) ++i;
+            continue;
+        }
+        if (path[i] == '/' || path[i] == '\\') {
+            last_sep = i;
+        }
+    }
+    return last_sep;
+#else
+    return path.find_last_of("/\\");
+#endif
+}
+} // namespace
+
 std::string parent_directory(const std::string& path) {
-    const auto pos = path.find_last_of("/\\");
+    const auto pos = find_last_path_sep_safe(path);
     if (pos == std::string::npos) return "";
     if (pos == 0) return path.substr(0, 1);
     return path.substr(0, pos);
@@ -142,8 +168,8 @@ std::string parent_directory(const std::string& path) {
 
 std::string join_path(const std::string& dir, const std::string& name) {
     if (dir.empty()) return name;
-    const char c = dir.back();
-    if (c == '/' || c == '\\') return dir + name;
+    const auto last_sep = find_last_path_sep_safe(dir);
+    if (last_sep != std::string::npos && last_sep + 1 == dir.size()) return dir + name;
 #if defined(_WIN32)
     return dir + "\\" + name;
 #else

@@ -388,7 +388,7 @@ BookMinimaxResult WinrateBook::search_minimax(Board& board,
         return res;
     }
 
-    const int clamped_depth = std::clamp(max_depth, 1, 256);
+    const int clamped_depth = std::clamp(max_depth, 1, 512);
     const Color stm = board.side_to_move();
     const bool is_black = (stm == BLACK);
 

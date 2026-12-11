@@ -3,13 +3,15 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <random>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
-constexpr int BOOK_MATE_EVAL      = 30000; // DB decisive leaf value (+30000 when > +600, -30000 when < -600)
-constexpr int BOOK_RULE_MATE_EVAL = 32000; // On-board checkmate / perpetual-check rule outcome in minimax
+constexpr int BOOK_MATE_EVAL       = 30000; // DB decisive leaf value (+30000 when > +600, -30000 when < -600)
+constexpr int BOOK_RULE_MATE_EVAL  = 32000; // On-board checkmate / perpetual-check rule outcome in minimax
+constexpr int DEFAULT_BOOK_MINIMAX_DEPTH = 200; // 200-ply default minimax depth across opening/midgame/endgame DB
 
 struct BookMinimaxResult {
     bool              in_book         = false; // true iff current hash is in DB AND has >=1 book continuation
@@ -23,6 +25,95 @@ struct BookMinimaxResult {
     uint64_t          visited_nodes   = 0;
     std::vector<Move> pv;
 };
+
+// ============================================================================
+// Elo Rating & 95% Trinomial-Wilson Confidence Interval Calculator
+//   Used by `diversity_bench` to measure exact Elo difference, winrate,
+//   95% confidence interval, and Likelihood of Superiority (LOS) of a
+//   `(--diversity-cp x, --midgame-margin y)` policy against the base engine.
+// ============================================================================
+struct EloStats {
+    int    wins          = 0;
+    int    draws         = 0;
+    int    losses        = 0;
+    int    games         = 0;
+    double winrate       = 0.5;   // empirical mean score (W + 0.5*D) / N in [0.0, 1.0]
+    double wr_se         = 0.0;   // trinomial standard error of mean score
+    double wr_ci95_lo    = 0.0;   // 95% CI lower bound on winrate
+    double wr_ci95_hi    = 1.0;   // 95% CI upper bound on winrate
+    double elo_diff      = 0.0;   // point Elo estimate (+inf / -inf on 100% / 0% shutout)
+    double elo_ci95_lo   = 0.0;   // 95% CI lower Elo bound (-inf if wr_ci95_lo <= 0)
+    double elo_ci95_hi   = 0.0;   // 95% CI upper Elo bound (+inf if wr_ci95_hi >= 1)
+    double elo_half_span = 0.0;   // +-Elo half-width when both bounds are finite
+    bool   elo_finite    = false; // true iff 0 < winrate < 1
+    bool   ci_lo_finite  = false; // true iff wr_ci95_lo > 0
+    bool   ci_hi_finite  = false; // true iff wr_ci95_hi < 1
+    double los_base      = 0.5;   // P(Base engine > Diverse policy) in [0.0, 1.0]
+    double los_diverse   = 0.5;   // P(Diverse policy > Base engine) in [0.0, 1.0]
+};
+
+inline double winrate_to_elo_diff(double p) noexcept {
+    if (p <= 0.0) return -std::numeric_limits<double>::infinity();
+    if (p >= 1.0) return +std::numeric_limits<double>::infinity();
+    return 400.0 * std::log10(p / (1.0 - p));
+}
+
+inline EloStats compute_elo_stats(int wins, int draws, int losses) noexcept {
+    EloStats st{};
+    st.wins   = std::max(0, wins);
+    st.draws  = std::max(0, draws);
+    st.losses = std::max(0, losses);
+    st.games  = st.wins + st.draws + st.losses;
+    if (st.games <= 0) {
+        return st;
+    }
+
+    const double n  = static_cast<double>(st.games);
+    const double w  = static_cast<double>(st.wins);
+    const double d  = static_cast<double>(st.draws);
+    const double l  = static_cast<double>(st.losses);
+    const double mu = (w + 0.5 * d) / n;
+    st.winrate      = std::clamp(mu, 0.0, 1.0);
+
+    const double s2_pop = (w * (1.0 - mu) * (1.0 - mu)
+                         + d * (0.5 - mu) * (0.5 - mu)
+                         + l * (0.0 - mu) * (0.0 - mu)) / n;
+    if (st.games >= 2) {
+        const double s2_unbiased = s2_pop * (n / (n - 1.0));
+        st.wr_se = std::sqrt(std::max(0.0, s2_unbiased) / n);
+    } else {
+        st.wr_se = std::sqrt(std::max(0.0, mu * (1.0 - mu)));
+    }
+
+    // 95% Trinomial-Wilson score confidence interval (z_{0.975} = 1.959963984540054)
+    constexpr double Z95  = 1.959963984540054;
+    constexpr double Z95_2 = Z95 * Z95;
+    const double center = n * mu + 0.5 * Z95_2;
+    const double half   = Z95 * std::sqrt(std::max(0.0, n * s2_pop + 0.25 * Z95_2));
+    const double denom  = n + Z95_2;
+
+    st.wr_ci95_lo = std::clamp((center - half) / denom, 0.0, 1.0);
+    st.wr_ci95_hi = std::clamp((center + half) / denom, 0.0, 1.0);
+    if (st.wins == 0 && st.draws == 0)   st.wr_ci95_lo = 0.0;
+    if (st.losses == 0 && st.draws == 0) st.wr_ci95_hi = 1.0;
+
+    st.elo_diff     = winrate_to_elo_diff(st.winrate);
+    st.elo_ci95_lo  = winrate_to_elo_diff(st.wr_ci95_lo);
+    st.elo_ci95_hi  = winrate_to_elo_diff(st.wr_ci95_hi);
+    st.elo_finite   = std::isfinite(st.elo_diff);
+    st.ci_lo_finite = std::isfinite(st.elo_ci95_lo);
+    st.ci_hi_finite = std::isfinite(st.elo_ci95_hi);
+    if (st.ci_lo_finite && st.ci_hi_finite) {
+        st.elo_half_span = 0.5 * (st.elo_ci95_hi - st.elo_ci95_lo);
+    }
+
+    if (st.wins + st.losses > 0) {
+        const double z_los = (l - w) / std::sqrt(w + l);
+        st.los_base    = std::clamp(0.5 * (1.0 + std::erf(z_los / 1.4142135623730951)), 0.0, 1.0);
+        st.los_diverse = 1.0 - st.los_base;
+    }
+    return st;
+}
 
 // ============================================================================
 // Greedy Self-Play Diversity Selector
@@ -150,7 +241,7 @@ public:
     // If `board.hash()` is not in `table_`, or has 0 legal continuations in `table_`,
     // returns `in_book = false` so `winrate_book_player` hands off to the external Shogi engine.
     BookMinimaxResult search_minimax(Board& board,
-                                     int max_depth = 64,
+                                     int max_depth = DEFAULT_BOOK_MINIMAX_DEPTH,
                                      int random_margin_cp = 0,
                                      uint64_t rng_seed = 0) const;
 
