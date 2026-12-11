@@ -9,12 +9,22 @@
 #include <unordered_map>
 #include <vector>
 
-constexpr int BOOK_MATE_EVAL       = 30000; // DB decisive leaf value (+30000 when > +600, -30000 when < -600)
-constexpr int BOOK_RULE_MATE_EVAL  = 32000; // On-board checkmate / perpetual-check rule outcome in minimax
-constexpr int DEFAULT_BOOK_MINIMAX_DEPTH = 200; // 200-ply default minimax depth across opening/midgame/endgame DB
+constexpr int BOOK_MATE_EVAL             = 30000; // DB decisive leaf value (+30000 when > +600, -30000 when < -600)
+constexpr int BOOK_RULE_MATE_EVAL        = 32000; // On-board checkmate / perpetual-check rule outcome in minimax
+constexpr int DEFAULT_BOOK_MINIMAX_DEPTH = 200;   // 200-ply default minimax depth across opening/midgame/endgame DB
+
+// Repertoire ownership bitmask for each child position `ch` in `winrate_book.db`:
+//   - `BOOK_REP_SENTE` (1): move into `ch` was selected as Black's `margin=0` best move
+//   - `BOOK_REP_GOTE`  (2): move into `ch` was selected as White's `margin=0` best move
+//   - `BOOK_REP_NONE`  (0): move into `ch` was explored ONLY as an opponent-diversity branch
+//   - `BOOK_REP_BOTH`  (3): root / blessed for both / legacy 2-column `(hash, eval)` DB entry
+constexpr uint8_t BOOK_REP_NONE  = 0x00;
+constexpr uint8_t BOOK_REP_SENTE = 0x01;
+constexpr uint8_t BOOK_REP_GOTE  = 0x02;
+constexpr uint8_t BOOK_REP_BOTH  = 0x03;
 
 struct BookMinimaxResult {
-    bool              in_book         = false; // true iff current hash is in DB AND has >=1 book continuation
+    bool              in_book         = false; // true iff current hash is in DB AND has >=1 blessed continuation
     bool              hash_present    = false; // true iff current hash itself exists in DB
     Move              best_move       = MOVE_NONE;
     int               black_eval      = 0;     // backed-up minimax Black-perspective evaluation (cp)
@@ -86,7 +96,7 @@ inline EloStats compute_elo_stats(int wins, int draws, int losses) noexcept {
     }
 
     // 95% Trinomial-Wilson score confidence interval (z_{0.975} = 1.959963984540054)
-    constexpr double Z95  = 1.959963984540054;
+    constexpr double Z95   = 1.959963984540054;
     constexpr double Z95_2 = Z95 * Z95;
     const double center = n * mu + 0.5 * Z95_2;
     const double half   = Z95 * std::sqrt(std::max(0.0, n * s2_pop + 0.25 * Z95_2));
@@ -117,8 +127,8 @@ inline EloStats compute_elo_stats(int wins, int draws, int losses) noexcept {
 
 // ============================================================================
 // Greedy Self-Play Diversity Selector
-//   Ensures move diversity during greedy self-play line generation while
-//   strictly bounding strength loss within `opening_margin_cp` / `midgame_margin_cp`.
+//   Ensures opponent move diversity during asymmetric self-play book generation
+//   while strictly bounding deviation within `opening_margin_cp` / `midgame_margin_cp`.
 // ============================================================================
 struct GreedyCandidateMove {
     Move     move       = MOVE_NONE;
@@ -152,7 +162,6 @@ inline Move select_diverse_greedy_move(
     const int margin_cp = std::max(0, (ply < cfg.opening_plies) ? cfg.opening_margin_cp : cfg.midgame_margin_cp);
 
     // 1. Hard quality gate: keep ONLY moves within `margin_cp` of `best_cp`
-    //    ("even if slightly weaker, ensure move diversity" -- never allow large blunders!)
     std::vector<GreedyCandidateMove> eligible;
     eligible.reserve(candidates.size());
     for (const auto& c : candidates) {
@@ -206,48 +215,57 @@ inline Move select_diverse_greedy_move(
 }
 
 // ============================================================================
-// WinrateBook: `(Zobrist hash, black_eval)` Opening Book DB & Minimax Search
-//   (Class name preserved for drop-in build compatibility; stores
-//    Black-perspective centipawn evaluations and +-30000 decisive cutoffs.)
+// WinrateBook: `(Zobrist hash, black_eval[, rep_mask])` Opening Book DB & Minimax
+//   Stores Black-perspective centipawn evaluations, +-30000 decisive cutoffs,
+//   and asymmetric Sente/Gote repertoire ownership masks so `search_minimax`
+//   strictly plays `margin=0` best moves on our turns while defending against
+//   all recorded opponent branches.
 // ============================================================================
 class WinrateBook {
 public:
-    void   clear() { table_.clear(); sample_counts_.clear(); }
+    void   clear() { table_.clear(); sample_counts_.clear(); rep_masks_.clear(); }
     size_t size() const { return table_.size(); }
     bool   empty() const { return table_.empty(); }
 
     bool     contains(uint64_t hash) const;
     int      get_black_eval(uint64_t hash, int fallback = 0) const;
     uint32_t get_sample_count(uint64_t hash) const;
+    uint8_t  get_rep_mask(uint64_t hash) const;
+    void     add_rep_mask(uint64_t hash, uint8_t mask);
 
-    // Set `(hash, black_eval)` directly (Black-perspective centipawns)
-    void put(uint64_t hash, int black_eval, uint32_t samples = 1);
+    // Set `(hash, black_eval)` directly (OR-ing `rep_mask` with any existing repertoire bits)
+    void put(uint64_t hash, int black_eval, uint32_t samples = 1, uint8_t rep_mask = BOOK_REP_BOTH);
 
     // Weighted average merge when combining multiple evaluations of the same hash
-    int merge_eval_result(uint64_t hash, int new_black_eval, uint32_t weight = 1);
+    int merge_eval_result(uint64_t hash, int new_black_eval, uint32_t weight = 1, uint8_t rep_mask = BOOK_REP_BOTH);
 
-    // Load `(hash, black_eval)` entries from DB file
+    // Load `(hash, black_eval[, S|G|B|O])` entries from DB file
     bool load(const std::string& path, std::string* err_out = nullptr);
 
-    // Atomically write the entire `(hash, black_eval)` table to `path`
+    // Atomically write the entire `(hash, black_eval[, rep])` table to `path`
     bool save_atomic(const std::string& path, std::string* err_out = nullptr) const;
 
-    // Append a single `(hash, black_eval)` record immediately for live crash durability
-    static bool append_record(const std::string& path, uint64_t hash, int black_eval);
+    // Append a single `(hash, black_eval[, rep])` record immediately for live crash durability
+    static bool append_record(const std::string& path, uint64_t hash, int black_eval,
+                              uint8_t rep_mask = BOOK_REP_BOTH);
 
-    // Minimax search strictly within recorded `(hash, black_eval)` entries in `table_`:
-    //   - BLACK maximizes `black_eval`
-    //   - WHITE minimizes `black_eval` (maximizes `-black_eval`)
-    // If `board.hash()` is not in `table_`, or has 0 legal continuations in `table_`,
-    // returns `in_book = false` so `winrate_book_player` hands off to the external Shogi engine.
+    // Repertoire-aware minimax search strictly within recorded entries in `table_`:
+    //   - On root player's turns (`stm == root_stm`), only moves blessed for root player's
+    //     repertoire (`BOOK_REP_SENTE` for Black, `BOOK_REP_GOTE` for White) are eligible.
+    //   - On opponent's turns (`stm != root_stm`), ALL recorded DB moves are searched so
+    //     minimax evaluates against the opponent's strongest reply.
+    //   - If `board.hash()` is not in `table_`, or has 0 blessed continuations for `root_stm`,
+    //     returns `in_book = false` so `winrate_book_player` hands off to the external engine.
     BookMinimaxResult search_minimax(Board& board,
                                      int max_depth = DEFAULT_BOOK_MINIMAX_DEPTH,
                                      int random_margin_cp = 0,
                                      uint64_t rng_seed = 0) const;
 
-    const std::unordered_map<uint64_t, int>& entries() const { return table_; }
+    const std::unordered_map<uint64_t, int>&     entries()   const { return table_; }
+    const std::unordered_map<uint64_t, uint8_t>& rep_masks() const { return rep_masks_; }
 
 private:
     std::unordered_map<uint64_t, int>      table_;
     std::unordered_map<uint64_t, uint32_t> sample_counts_;
+    std::unordered_map<uint64_t, uint8_t>  rep_masks_;
 };

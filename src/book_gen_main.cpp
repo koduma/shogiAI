@@ -13,6 +13,7 @@
 #include "winrate_book.hpp"
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -28,12 +29,20 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace {
 
 constexpr uint64_t DEFAULT_12M8_NODES     = 12'800'000ULL;
 constexpr int      DEFAULT_CUTOFF_EVAL_CP = 600;
+
+enum class RepertoireSideMode {
+    BOTH,      // Odd lines = Sente repertoire (Black 0cp, White diverse); Even lines = Gote repertoire (White 0cp, Black diverse)
+    SENTE,     // All lines = Sente repertoire (Black 0cp best, White diverse)
+    GOTE,      // All lines = Gote repertoire  (White 0cp best, Black diverse)
+    SYMMETRIC  // Legacy mode: both sides use diversity margins
+};
 
 struct GenConfig {
 #if defined(_WIN32)
@@ -47,33 +56,41 @@ struct GenConfig {
     std::string progress_file        = "";
     int         fv_scale             = 0;
 
-    // Diverse greedy self-play line generation controls:
-    //   1 self-play game at 12,800,000 nodes/ply directly yields `(hash, black_eval)`.
-    //   If `black_eval > +600` -> record `(hash, 30000)` and finish current line immediately.
-    //   If `black_eval < -600` -> record `(hash, -30000)` and finish current line immediately.
-    int         num_lines            = 20;                     // number of diverse greedy self-play games per run
-    int         target_total_nodes   = 0;                      // optional target DB size (0 = run num_lines greedy games)
-    int         max_ply              = 50;                     // max plies from startpos recorded per greedy self-play game
-    uint64_t    global_nodes         = DEFAULT_12M8_NODES;     // 12,800,000 nodes per ply in the 1 greedy self-play game
-    int         eval_threshold_cp    = DEFAULT_CUTOFF_EVAL_CP; // > +600 -> +30000 & stop line; < -600 -> -30000 & stop line
+    // Asymmetric 12.8M-node self-play line generation controls:
+    //   - Self turns use `self_margin_cp` (default 0 = strict 12,800,000-node pure best move, MultiPV=1).
+    //   - Opponent turns use `opening_margin_cp` / `midgame_margin_cp` + novelty bonus so opponent replies diversify.
+    //   - If `black_eval > +600` -> record `(hash, 30000)` and finish current line immediately.
+    //   - If `black_eval < -600` -> record `(hash, -30000)` and finish current line immediately.
+    RepertoireSideMode side_mode     = RepertoireSideMode::BOTH;
+    int         num_lines            = 20;
+    int         target_total_nodes   = 0;
+    int         max_ply              = 50;
+    uint64_t    global_nodes         = DEFAULT_12M8_NODES;
+    int         eval_threshold_cp    = DEFAULT_CUTOFF_EVAL_CP;
 
-    // Greedy move diversity controls ("ensure move diversity even if slightly weaker")
-    int         diversity_candidates = 5;                      // top K moves considered at each ply
-    int         opening_margin_cp    = 35;                     // max eval drop (cp) allowed in opening (ply < opening_plies)
-    int         midgame_margin_cp    = 20;                     // max eval drop (cp) allowed after opening_plies
-    int         opening_plies        = 20;                     // ply boundary between opening and midgame margin
-    double      novelty_bonus_cp     = 24.0;                   // exploration bonus (cp) for unvisited/less-visited hashes
-    double      softmax_temp_cp      = 12.0;                   // softmax temperature (cp) among eligible moves
+    // Move diversity controls (applied to OPPONENT turns in asymmetric mode; self turns use `self_margin_cp = 0`)
+    int         self_margin_cp       = 0;    // default 0 = pure best move only on our own repertoire turns!
+    int         diversity_candidates = 5;    // top K opponent moves considered per opponent ply
+    int         opening_margin_cp    = 35;   // max opponent eval drop (cp) allowed in opening (ply < opening_plies)
+    int         midgame_margin_cp    = 20;   // max opponent eval drop (cp) allowed after opening_plies
+    int         opening_plies        = 20;   // ply boundary between opening and midgame margin
+    double      novelty_bonus_cp     = 24.0; // exploration bonus (cp) for unvisited opponent branches
+    double      softmax_temp_cp      = 12.0; // softmax temperature (cp) among eligible opponent moves
 
     // Worker / thread & persistence controls
-    int         workers              = 0;                      // 0 -> auto (1 process for MultiPV, CPU cores for non-MultiPV)
-    int         threads_per_worker   = 0;                      // 0 -> auto (CPU cores for MultiPV, 1 per worker for non-MultiPV)
+    int         workers              = 0;
+    int         threads_per_worker   = 0;
     int         hash_mb_per_worker   = 256;
-    uint64_t    rng_seed             = 0;                      // 0 -> random hardware/clock seed
-    bool        reset_book           = false;                  // start fresh from 0 entries (overwrite existing book)
-    bool        re_eval_existing     = false;                  // overwrite existing hashes in DB when revisited
-    bool        stats_only           = false;                  // print book diagnostics and exit
+    uint64_t    rng_seed             = 0;
+    bool        reset_book           = false;
+    bool        re_eval_existing     = false;
+    bool        stats_only           = false;
 };
+
+std::string to_lower_ascii(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
 
 std::string build_position_cmd(const std::vector<Move>& history) {
     std::ostringstream oss;
@@ -110,7 +127,6 @@ int move_opening_heuristic_priority(Board& b, Move m) {
     return p;
 }
 
-// Convert USI search result to unified side-to-move centipawn scale `[-BOOK_MATE_EVAL, +BOOK_MATE_EVAL]`
 int usi_result_to_stm_cp(const UsiEvalResult& r) {
     if (r.is_declare_win) return +BOOK_MATE_EVAL;
     if (!r.ok || r.is_resign) return -BOOK_MATE_EVAL;
@@ -121,7 +137,6 @@ int usi_result_to_stm_cp(const UsiEvalResult& r) {
     return std::clamp(r.score_stm_cp, -(BOOK_MATE_EVAL - 1000), +(BOOK_MATE_EVAL - 1000));
 }
 
-// Convert 1-ply child search result (from opponent's STM POV) to parent mover's POV centipawns
 int child_eval_result_to_mover_cp(const UsiEvalResult& child_r) {
     if (child_r.is_declare_win) return -(BOOK_MATE_EVAL - 1);
     if (!child_r.ok)            return -(BOOK_MATE_EVAL - 1);
@@ -135,9 +150,6 @@ int child_eval_result_to_mover_cp(const UsiEvalResult& child_r) {
     return -std::clamp(child_r.score_stm_cp, -(BOOK_MATE_EVAL - 1000), +(BOOK_MATE_EVAL - 1000));
 }
 
-// Apply decisive cutoff rule:
-//   - If `raw_black_eval > +threshold_cp` (e.g. > +600): map to `+30000` and signal line stop.
-//   - If `raw_black_eval < -threshold_cp` (e.g. < -600): map to `-30000` and signal line stop.
 int apply_decisive_cutoff(int raw_black_eval, int threshold_cp, bool& out_triggered) noexcept {
     out_triggered = false;
     if (threshold_cp > 0) {
@@ -163,8 +175,9 @@ std::string format_signed_cp(int cp) {
 }
 
 struct GlobalPlyEval {
-    std::vector<GreedyCandidateMove> candidates;
-    int      root_stm_cp     = 0;     // best evaluation of current position from STM's POV
+    std::vector<GreedyCandidateMove> raw_candidates; // unfiltered sorted candidates (for session caching)
+    std::vector<GreedyCandidateMove> candidates;     // cycle-filtered candidates for move selection
+    int      root_stm_cp     = 0;
     int      reached_depth   = 0;
     uint64_t searched_nodes  = 0;
     bool     is_declare_win  = false;
@@ -172,15 +185,15 @@ struct GlobalPlyEval {
 };
 
 // ============================================================================
-// Evaluate Top Candidate Moves AND Obtain Current Position's Global Evaluation
-// in a Single 12,800,000-Node Search Step:
-//   - Path A: Native `MultiPV` single search (`go nodes <global_nodes>`, Suisho 5 / YaneuraOu / TsuyouraOu)
-//   - Path B: Parallel 2-stage USI evaluation across worker pool (`shogi_engine`)
+// Evaluate Current Position at `cfg.global_nodes` (12,800,000 nodes):
+//   - On SELF turns (`active_margin_cp == 0`): runs pure `MultiPV=1` full-depth search (`want_k = 1`).
+//   - On OPPONENT turns (`active_margin_cp > 0`): runs `MultiPV = K + 1` (or parallel worker pool)
+//     to discover diverse strong opponent replies within `active_margin_cp`.
 // ============================================================================
 GlobalPlyEval evaluate_global_ply(
     std::vector<std::unique_ptr<ExternalUsiEngine>>& pool,
     const std::vector<Move>& hist,
-    int ply,
+    int active_margin_cp,
     const GenConfig& cfg,
     const std::unordered_map<uint64_t, uint32_t>& visit_counts,
     const std::unordered_set<uint64_t>& episode_seen_hashes) {
@@ -196,8 +209,7 @@ GlobalPlyEval evaluate_global_ply(
     }
 
     const size_t total_legal = static_cast<size_t>(legal.size());
-    const int margin_cp = (ply < cfg.opening_plies) ? cfg.opening_margin_cp : cfg.midgame_margin_cp;
-    const int want_k = (margin_cp <= 0)
+    const int want_k = (active_margin_cp <= 0)
         ? 1
         : std::clamp(cfg.diversity_candidates + 1, 2, static_cast<int>(total_legal));
 
@@ -211,8 +223,8 @@ GlobalPlyEval evaluate_global_ply(
         std::sort(out.begin(), out.end(), [](const GreedyCandidateMove& a, const GreedyCandidateMove& b2) {
             return a.mover_cp > b2.mover_cp;
         });
-        // Preserve true unfiltered best evaluation of the root position before cycle filtering
-        res.root_stm_cp = out.front().mover_cp;
+        res.root_stm_cp    = out.front().mover_cp;
+        res.raw_candidates = out;
 
         if (out.size() > 1) {
             std::vector<GreedyCandidateMove> non_cycle;
@@ -231,7 +243,7 @@ GlobalPlyEval evaluate_global_ply(
 
     ExternalUsiEngine& main_eng = *pool[0];
 
-    // Path A: Native MultiPV search when supported by child engine (YaneuraOu / Suisho 5 / TsuyouraOu)
+    // Path A: Native MultiPV search on OPPONENT turns when supported (TsuyouraOu / Suisho 5 / YaneuraOu)
     if (want_k >= 2 && total_legal > 1 && main_eng.has_option("MultiPV")) {
         const int mpv = std::min<int>(static_cast<int>(total_legal), want_k);
         if (main_eng.set_option_if_supported("MultiPV", std::to_string(mpv))) {
@@ -353,7 +365,7 @@ GlobalPlyEval evaluate_global_ply(
         }
     }
 
-    // Path B: Universal USI Engine Search (`shogi_engine` & any non-MultiPV USI engine)
+    // Path B1: SELF turns (`want_k == 1`) or forced 1-move turns -> pure 12.8M-node `MultiPV=1` best-move search!
     if (want_k <= 1 || total_legal == 1) {
         std::ostringstream root_go;
         root_go << "go nodes " << cfg.global_nodes;
@@ -373,14 +385,13 @@ GlobalPlyEval evaluate_global_ply(
         b.undo_move(root_r.best_move);
         const int sc = usi_result_to_stm_cp(root_r);
         res.root_stm_cp = sc;
-        res.candidates.push_back(GreedyCandidateMove{root_r.best_move, ch, sc, lookup_visits(ch)});
+        GreedyCandidateMove gcm{root_r.best_move, ch, sc, lookup_visits(ch)};
+        res.raw_candidates.push_back(gcm);
+        res.candidates.push_back(gcm);
         return res;
     }
 
-    // Distribute `cfg.global_nodes` (12,800,000 nodes) across:
-    //   1) Root anchor search (`1/8` budget) so true PV1 is always anchored
-    //   2) Fast parallel pre-screen of top 14 moves across worker pool (`1/8` budget)
-    //   3) Deep parallel finalist evaluation of top `want_k` moves at exact 1-ply parity (`3/4` budget)
+    // Path B2: Non-MultiPV engine (`shogi_engine`) on OPPONENT turns
     const uint64_t root_probe_nodes = std::max<uint64_t>(200ULL, cfg.global_nodes / 8ULL);
     std::ostringstream probe_go;
     probe_go << "go nodes " << root_probe_nodes;
@@ -388,7 +399,7 @@ GlobalPlyEval evaluate_global_ply(
         build_position_cmd(hist), probe_go.str(), {}, watchdog_ms_for_nodes(root_probe_nodes));
     if (root_r.is_declare_win) { res.is_declare_win = true; return res; }
     if (!root_r.ok || root_r.is_resign || root_r.best_move == MOVE_NONE ||
-        !is_move_legal(b, root_r.best_move, b.in_check())) {
+         !is_move_legal(b, root_r.best_move, b.in_check())) {
         res.is_resign = true;
         return res;
     }
@@ -516,6 +527,17 @@ void print_book_diagnostics(const WinrateBook& book, const std::string& label) {
         return;
     }
 
+    size_t sente_blessed = 0, gote_blessed = 0, opp_only = 0;
+    for (const auto& kv : book.entries()) {
+        const uint8_t m = book.get_rep_mask(kv.first);
+        if (m & BOOK_REP_SENTE) ++sente_blessed;
+        if (m & BOOK_REP_GOTE)  ++gote_blessed;
+        if (m == BOOK_REP_NONE) ++opp_only;
+    }
+    std::cout << "  [Repertoire Entries] Sente-best=" << sente_blessed
+              << ", Gote-best=" << gote_blessed
+              << ", Opponent-branch=" << opp_only << "\n";
+
     Board root;
     root.set_startpos();
     const BookMinimaxResult root_mm = book.search_minimax(root, DEFAULT_BOOK_MINIMAX_DEPTH);
@@ -558,30 +580,40 @@ void print_book_diagnostics(const WinrateBook& book, const std::string& label) {
 void print_usage(const char* prog) {
     std::cout
         << "Usage: " << prog << " [options]\n"
-        << "  --engine <path>         Path to USI Shogi AI executable (default: shogi_engine.exe; Suisho 5 / YaneuraOu supported)\n"
+        << "Asymmetric 12.8M-Node Repertoire Book Generator:\n"
+        << "  Self turns play pure best moves (0 cp margin, MultiPV=1) while Opponent turns\n"
+        << "  diversify within (--diversity-cp, --midgame-margin) + novelty bonus.\n\n"
+        << "  --engine <path>         Path to USI Shogi AI executable (default: shogi_engine.exe; TsuyouraOu / Suisho 5 supported)\n"
         << "  --book <path>           Output evaluation book DB file (default: winrate_book.db)\n"
         << "  --reset                 Start fresh from scratch (overwrite any existing DB file)\n"
-        << "  --global-lines <L>      Number of 12.8M-node diverse greedy self-play games to run (alias: --lines, default: 20)\n"
-        << "  --target-nodes <N>      Keep running greedy self-play games until DB reaches N total positions (0 = use --lines)\n"
-        << "  --max-ply <N>           Max plies from startpos per greedy self-play game (default: 50)\n"
-        << "  --global-nodes <N>      Global evaluation search nodes per ply in self-play (alias: --nodes, default: 12800000)\n"
+        << "  --side <both|sente|gote|symmetric>\n"
+        << "                          both (default): odd lines build Sente (Black=0cp, White=diverse),\n"
+        << "                                          even lines build Gote (White=0cp, Black=diverse)\n"
+        << "                          sente: all lines build Sente repertoire (Black=0cp, White=diverse)\n"
+        << "                          gote:  all lines build Gote repertoire  (White=0cp, Black=diverse)\n"
+        << "                          symmetric: legacy mode applying diversity margins to both sides\n"
+        << "  --global-lines <L>      Number of 12.8M-node self-play lines to run (alias: --lines, default: 20)\n"
+        << "  --target-nodes <N>      Keep running lines until DB reaches N total positions (0 = use --lines)\n"
+        << "  --max-ply <N>           Max plies from startpos per line (default: 50)\n"
+        << "  --global-nodes <N>      Global evaluation search nodes per ply (alias: --nodes, default: 12800000)\n"
         << "  --threshold <cp>        Decisive cutoff cp: > +cp records +30000 & ends line; < -cp records -30000 & ends line (default: 600; 0 = disabled)\n"
-        << "  --diversity-cp <cp>     Max eval drop (cp) allowed for opening move diversity (default: 35; 0 = pure best)\n"
-        << "  --midgame-margin <cp>   Max eval drop (cp) allowed after --opening-plies (default: 20)\n"
+        << "  --self-margin <cp>      Eval drop margin cp on OUR OWN repertoire turns (default: 0 = pure best move only!)\n"
+        << "  --diversity-cp <cp>     Max eval drop cp on OPPONENT opening turns (default: 35)\n"
+        << "  --midgame-margin <cp>   Max eval drop cp on OPPONENT turns after --opening-plies (default: 20)\n"
         << "  --opening-plies <N>     Ply threshold for --diversity-cp vs --midgame-margin (default: 20)\n"
-        << "  --candidates <K>        Max candidate moves evaluated per greedy ply (default: 5)\n"
-        << "  --novelty-cp <cp>       Exploration bonus in cp for unvisited branches within margin (default: 24)\n"
-        << "  --temp-cp <cp>          Softmax temperature in cp among near-best moves (default: 12)\n"
-        << "  --re-eval               Overwrite existing DB hashes with the new global evaluation when revisited\n"
+        << "  --candidates <K>        Max opponent candidate moves evaluated per opponent ply (default: 5)\n"
+        << "  --novelty-cp <cp>       Exploration bonus in cp for unvisited opponent branches (default: 24)\n"
+        << "  --temp-cp <cp>          Softmax temperature in cp among near-best opponent moves (default: 12)\n"
+        << "  --re-eval               Overwrite existing DB hashes with new global evaluation when revisited\n"
         << "  --workers <W>           Parallel child engine processes for non-MultiPV engines (default: auto)\n"
         << "  --threads <T>           Threads per engine process (default: CPU cores for MultiPV, 1 per worker otherwise)\n"
         << "  --hash-mb <MB>          USI_Hash / Hash MB per engine process (default: 256)\n"
-        << "  --seed <S>              RNG seed for greedy move diversity (default: 0 = random seed)\n"
+        << "  --seed <S>              RNG seed for opponent move diversity (default: 0 = random seed)\n"
         << "  --eval-dir <dir>        Optional EvalDir override passed to child engine\n"
         << "  --eval-file <path>      Optional EvalFile override passed to child engine\n"
         << "  --progress-file <path>  Optional ProgressFile override passed to child engine\n"
         << "  --fv-scale <N>          Optional FV_SCALE override passed to child engine\n"
-        << "  --stats                 Print minimax coverage & hit diagnostics of --book and exit\n";
+        << "  --stats                 Print 200-ply minimax coverage & repertoire diagnostics of --book and exit\n";
 }
 
 } // namespace
@@ -603,7 +635,17 @@ int main(int argc, char** argv) {
         } else if (arg == "--engine")                               cfg.engine_path = next_str();
         else if (arg == "--book" || arg == "--out")                 cfg.book_path = next_str();
         else if (arg == "--reset" || arg == "--from-scratch" || arg == "--no-resume") cfg.reset_book = true;
-        else if (arg == "--global-lines" || arg == "--lines" || arg == "--runs") cfg.num_lines = std::max(1, std::stoi(next_str()));
+        else if (arg == "--side" || arg == "--repertoire") {
+            const std::string sm = to_lower_ascii(next_str());
+            if (sm == "both" || sm == "dual" || sm == "all")        cfg.side_mode = RepertoireSideMode::BOTH;
+            else if (sm == "sente" || sm == "black" || sm == "b")   cfg.side_mode = RepertoireSideMode::SENTE;
+            else if (sm == "gote"  || sm == "white" || sm == "w")   cfg.side_mode = RepertoireSideMode::GOTE;
+            else if (sm == "symmetric" || sm == "sym")              cfg.side_mode = RepertoireSideMode::SYMMETRIC;
+            else {
+                std::cerr << "[BookGen] Unknown --side '" << sm << "' (use both, sente, gote, or symmetric)\n";
+                return 1;
+            }
+        } else if (arg == "--global-lines" || arg == "--lines" || arg == "--runs") cfg.num_lines = std::max(1, std::stoi(next_str()));
         else if (arg == "--target-nodes" || arg == "--add-nodes")   cfg.target_total_nodes = std::max(0, std::stoi(next_str()));
         else if (arg == "--max-ply" || arg == "--max-plies")        cfg.max_ply = std::clamp(std::stoi(next_str()), 1, 500);
         else if (arg == "--global-nodes" || arg == "--nodes" || arg == "--greedy-nodes" || arg == "--branch-nodes") {
@@ -621,7 +663,8 @@ int main(int argc, char** argv) {
             std::cout << "[BookGen] Notice: ignored legacy option '" << arg
                       << "' (recording (hash, black_eval) directly from global self-play at "
                       << cfg.global_nodes << " nodes/ply).\n";
-        } else if (arg == "--diversity-cp")                         cfg.opening_margin_cp = std::max(0, std::stoi(next_str()));
+        } else if (arg == "--self-margin" || arg == "--self-diversity-cp") cfg.self_margin_cp = std::max(0, std::stoi(next_str()));
+        else if (arg == "--diversity-cp")                           cfg.opening_margin_cp = std::max(0, std::stoi(next_str()));
         else if (arg == "--midgame-margin")                         { cfg.midgame_margin_cp = std::max(0, std::stoi(next_str())); midgame_margin_explicit = true; }
         else if (arg == "--opening-plies")                          cfg.opening_plies = std::max(0, std::stoi(next_str()));
         else if (arg == "--candidates")                             cfg.diversity_candidates = std::clamp(std::stoi(next_str()), 1, 20);
@@ -670,6 +713,9 @@ int main(int argc, char** argv) {
 
     WinrateBook book;
     std::unordered_map<uint64_t, uint32_t> visit_counts;
+    Board start_ref;
+    start_ref.set_startpos();
+    const uint64_t startpos_hash = start_ref.hash();
 
     if (cfg.reset_book) {
         std::remove(cfg.book_path.c_str());
@@ -682,9 +728,13 @@ int main(int argc, char** argv) {
     } else if (file_exists_nonempty_path(cfg.book_path)) {
         std::string err;
         if (book.load(cfg.book_path, &err)) {
+            size_t legacy_both_cnt = 0;
             std::vector<std::pair<uint64_t, int>> to_upgrade;
             for (const auto& kv : book.entries()) {
                 visit_counts[kv.first] = 1u;
+                if (kv.first != startpos_hash && book.get_rep_mask(kv.first) == BOOK_REP_BOTH) {
+                    ++legacy_both_cnt;
+                }
                 if (cfg.eval_threshold_cp > 0) {
                     if (kv.second > cfg.eval_threshold_cp && kv.second != +BOOK_MATE_EVAL) {
                         to_upgrade.push_back({kv.first, +BOOK_MATE_EVAL});
@@ -695,13 +745,17 @@ int main(int argc, char** argv) {
             }
             if (!to_upgrade.empty()) {
                 for (const auto& up : to_upgrade) {
-                    book.put(up.first, up.second, 1u);
+                    book.put(up.first, up.second, 1u, book.get_rep_mask(up.first));
                 }
                 std::string save_err;
                 book.save_atomic(cfg.book_path, &save_err);
                 std::cout << "[BookGen] Upgraded " << to_upgrade.size()
                           << " existing entry/entries exceeding +-" << cfg.eval_threshold_cp
                           << " cp to +-30000.\n";
+            }
+            if (legacy_both_cnt > 10 && cfg.side_mode != RepertoireSideMode::SYMMETRIC) {
+                std::cout << "[BookGen] Notice: Existing DB contains " << legacy_both_cnt
+                          << " legacy symmetric entries. Pass --reset when starting a pure asymmetric repertoire from scratch.\n";
             }
             print_book_diagnostics(book, "Loaded Existing Book (" + cfg.book_path + ")");
         }
@@ -726,7 +780,6 @@ int main(int argc, char** argv) {
         return eng.ensure_ready();
     };
 
-    // Start primary engine first to inspect `MultiPV` capability and size pool/threads optimally
     auto first_eng = std::make_unique<ExternalUsiEngine>();
     {
         std::string err;
@@ -737,7 +790,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    const bool single_process_mode = first_eng->has_option("MultiPV") || (cfg.opening_margin_cp == 0 && cfg.midgame_margin_cp == 0);
+    const bool all_zero_margin = (cfg.self_margin_cp == 0 && cfg.opening_margin_cp == 0 && cfg.midgame_margin_cp == 0);
+    const bool single_process_mode = first_eng->has_option("MultiPV") || all_zero_margin;
     int actual_workers = 1;
     int actual_threads = 1;
     if (single_process_mode) {
@@ -782,24 +836,48 @@ int main(int argc, char** argv) {
         ? pool[0]->exe_path()
         : (pool[0]->engine_id_name() + " [" + pool[0]->exe_path() + "]");
 
+    const char* side_label =
+        (cfg.side_mode == RepertoireSideMode::BOTH)      ? "Asymmetric Dual (odd=Sente, even=Gote)"
+      : (cfg.side_mode == RepertoireSideMode::SENTE)     ? "Asymmetric Sente-Only (Black=self, White=opponent)"
+      : (cfg.side_mode == RepertoireSideMode::GOTE)      ? "Asymmetric Gote-Only (White=self, Black=opponent)"
+                                                         : "Legacy Symmetric (both sides diverse)";
+
     std::cout << "[BookGen] Started " << actual_workers << " process(es) x " << actual_threads
               << " thread(s): " << id_label << "\n"
-              << "[BookGen] Mode: Single-Pass 12.8M-Node Diverse Greedy Self-Play -> Direct (hash, black_eval) DB\n"
+              << "[BookGen] Mode: " << side_label << " | Single-Pass 12.8M-Node -> (hash, black_eval) DB\n"
               << "  lines=" << (cfg.target_total_nodes > 0 ? "until_target" : std::to_string(cfg.num_lines))
               << (cfg.target_total_nodes > 0 ? (" (target_nodes=" + std::to_string(cfg.target_total_nodes) + ")") : "")
               << ", max_ply=" << cfg.max_ply
               << ", global_nodes=" << cfg.global_nodes
               << ", cutoff_cp=" << (cfg.eval_threshold_cp > 0 ? ("+-" + std::to_string(cfg.eval_threshold_cp) + " -> +-30000") : "disabled")
-              << ", diversity_cp=" << cfg.opening_margin_cp << "/" << cfg.midgame_margin_cp << "\n";
+              << ", self_margin_cp=" << cfg.self_margin_cp
+              << ", opp_diversity_cp=" << cfg.opening_margin_cp << "/" << cfg.midgame_margin_cp << "\n";
     std::cout.flush();
 
-    GreedyDiversityConfig div_cfg;
-    div_cfg.max_candidates    = cfg.diversity_candidates;
-    div_cfg.opening_margin_cp = cfg.opening_margin_cp;
-    div_cfg.midgame_margin_cp = cfg.midgame_margin_cp;
-    div_cfg.opening_plies     = cfg.opening_plies;
-    div_cfg.novelty_bonus_cp  = cfg.novelty_bonus_cp;
-    div_cfg.softmax_temp_cp   = cfg.softmax_temp_cp;
+    GreedyDiversityConfig opp_div_cfg;
+    opp_div_cfg.max_candidates    = cfg.diversity_candidates;
+    opp_div_cfg.opening_margin_cp = cfg.opening_margin_cp;
+    opp_div_cfg.midgame_margin_cp = cfg.midgame_margin_cp;
+    opp_div_cfg.opening_plies     = cfg.opening_plies;
+    opp_div_cfg.novelty_bonus_cp  = cfg.novelty_bonus_cp;
+    opp_div_cfg.softmax_temp_cp   = cfg.softmax_temp_cp;
+
+    GreedyDiversityConfig self_div_cfg;
+    self_div_cfg.max_candidates    = (cfg.self_margin_cp > 0) ? cfg.diversity_candidates : 1;
+    self_div_cfg.opening_margin_cp = cfg.self_margin_cp;
+    self_div_cfg.midgame_margin_cp = cfg.self_margin_cp;
+    self_div_cfg.opening_plies     = cfg.opening_plies;
+    self_div_cfg.novelty_bonus_cp  = (cfg.self_margin_cp > 0) ? cfg.novelty_bonus_cp : 0.0;
+    self_div_cfg.softmax_temp_cp   = (cfg.self_margin_cp > 0) ? cfg.softmax_temp_cp  : 0.0;
+
+    // Session caches eliminating redundant 12.8M-node trunk re-searches across lines 1..N
+    struct CachedSelfMove {
+        Move move                 = MOVE_NONE;
+        int  raw_child_black_eval = 0;
+        int  depth                = 0;
+    };
+    std::unordered_map<uint64_t, CachedSelfMove>                  self_move_cache;
+    std::unordered_map<uint64_t, std::vector<GreedyCandidateMove>> opp_cand_cache;
 
     size_t total_recorded_positions = 0;
 
@@ -810,14 +888,24 @@ int main(int argc, char** argv) {
             if (line_no > cfg.num_lines) break;
         }
 
+        const bool is_sym_line = (cfg.side_mode == RepertoireSideMode::SYMMETRIC);
+        const Color self_color =
+            (cfg.side_mode == RepertoireSideMode::SENTE) ? BLACK
+          : (cfg.side_mode == RepertoireSideMode::GOTE)  ? WHITE
+          : ((line_no % 2) == 1 ? BLACK : WHITE);
+
+        const char* line_rep_tag = is_sym_line ? "Symmetric"
+                                 : (self_color == BLACK ? "Sente-Rep [B=0cp best, W=diverse]"
+                                                        : "Gote-Rep  [W=0cp best, B=diverse]");
+
         const auto line_t0 = std::chrono::steady_clock::now();
         for (auto& w : pool) {
             w->send_usinewgame();
             w->ensure_ready();
         }
 
-        std::cout << "\n[Line " << line_no << "] Starting global " << cfg.global_nodes
-                  << "-node diverse greedy self-play (max_ply=" << cfg.max_ply << ")\n";
+        std::cout << "\n[Line " << line_no << " | " << line_rep_tag << "] Starting "
+                  << cfg.global_nodes << "-node self-play (max_ply=" << cfg.max_ply << ")\n";
         std::cout.flush();
 
         Board b;
@@ -830,11 +918,23 @@ int main(int argc, char** argv) {
         size_t line_new_records = 0;
         size_t line_skipped     = 0;
 
+        auto ensure_rep_blessing = [&](uint64_t pos_hash, uint8_t req_mask) {
+            if (req_mask == BOOK_REP_NONE || !book.contains(pos_hash)) return;
+            const uint8_t cur_m = book.get_rep_mask(pos_hash);
+            if ((cur_m & req_mask) != req_mask) {
+                book.add_rep_mask(pos_hash, req_mask);
+                WinrateBook::append_record(
+                    cfg.book_path, pos_hash, book.get_black_eval(pos_hash), book.get_rep_mask(pos_hash));
+            }
+        };
+
         auto record_position_live = [&](int ply_idx, Move move_into_pos, uint64_t pos_hash,
-                                        int black_eval, int depth, uint64_t nodes, int elapsed_ms,
+                                        int black_eval, uint8_t rep_mask,
+                                        int depth, uint64_t nodes, int elapsed_ms,
                                         bool force_decisive_update = false, int raw_before_cutoff = 0) -> bool {
             const bool already_in_db = book.contains(pos_hash);
             if (already_in_db && !cfg.re_eval_existing) {
+                ensure_rep_blessing(pos_hash, rep_mask);
                 if (!(force_decisive_update && book.get_black_eval(pos_hash) != black_eval)) {
                     ++line_skipped;
                     return true;
@@ -845,15 +945,21 @@ int main(int argc, char** argv) {
                 return false;
             }
 
-            book.put(pos_hash, black_eval, 1u);
-            WinrateBook::append_record(cfg.book_path, pos_hash, black_eval);
+            book.put(pos_hash, black_eval, 1u, rep_mask);
+            WinrateBook::append_record(cfg.book_path, pos_hash, black_eval, book.get_rep_mask(pos_hash));
             ++line_new_records;
             ++total_recorded_positions;
+
+            const uint8_t stored_m = book.get_rep_mask(pos_hash);
+            const char* m_tag = (stored_m == BOOK_REP_SENTE) ? "S"
+                              : (stored_m == BOOK_REP_GOTE)  ? "G"
+                              : (stored_m == BOOK_REP_NONE)  ? "O" : "B";
 
             const std::string mv_label = (ply_idx == 0) ? "startpos" : move_to_usi(move_into_pos);
             std::cout << "  [Line " << std::setw(2) << line_no
                       << " | Ply " << std::setw(2) << ply_idx << "/" << cfg.max_ply << "] "
                       << std::setw(8) << mv_label
+                      << " [" << m_tag << "]"
                       << " | hash=0x" << std::hex << std::setw(16) << std::setfill('0') << pos_hash
                       << std::dec << std::setfill(' ')
                       << " | black_eval=" << std::setw(6) << format_signed_cp(black_eval);
@@ -868,13 +974,28 @@ int main(int argc, char** argv) {
             return true;
         };
 
-        Move prev_move = MOVE_NONE;
-        bool target_reached = false;
+        auto lookup_visits = [&](uint64_t ch) -> uint32_t {
+            const auto it = visit_counts.find(ch);
+            return (it != visit_counts.end()) ? it->second : 0u;
+        };
+
+        Move    prev_move        = MOVE_NONE;
+        uint8_t incoming_rep_bit = BOOK_REP_BOTH; // `startpos` is shared root
+        bool    target_reached   = false;
 
         for (int ply = 0; ply < cfg.max_ply; ++ply) {
             const auto ply_t0 = std::chrono::steady_clock::now();
             const uint64_t cur_hash = b.hash();
             const Color stm = b.side_to_move();
+
+            const bool is_self_turn = !is_sym_line && (stm == self_color);
+            const GreedyDiversityConfig& active_div_cfg = is_self_turn ? self_div_cfg : opp_div_cfg;
+            const int active_margin_cp = (ply < active_div_cfg.opening_plies)
+                ? active_div_cfg.opening_margin_cp
+                : active_div_cfg.midgame_margin_cp;
+            const uint8_t child_rep_bit = (is_sym_line || is_self_turn)
+                ? (stm == BLACK ? BOOK_REP_SENTE : BOOK_REP_GOTE)
+                : BOOK_REP_NONE;
 
             // 1. Check rule-terminal status of current position
             const RepetitionResult rep = b.repetition_result();
@@ -885,7 +1006,7 @@ int main(int argc, char** argv) {
                 } else if (rep == RepetitionResult::SIDE_TO_MOVE_LOSES) {
                     term_beval = (stm == BLACK) ? -BOOK_MATE_EVAL : +BOOK_MATE_EVAL;
                 }
-                record_position_live(ply, prev_move, cur_hash, term_beval, 0, 0, 0);
+                record_position_live(ply, prev_move, cur_hash, term_beval, incoming_rep_bit, 0, 0, 0);
                 break;
             }
 
@@ -893,12 +1014,13 @@ int main(int argc, char** argv) {
             generate_legal_moves(b, legal);
             if (legal.empty()) {
                 const int mate_beval = (stm == BLACK) ? -BOOK_MATE_EVAL : +BOOK_MATE_EVAL;
-                record_position_live(ply, prev_move, cur_hash, mate_beval, 0, 0, 0);
+                record_position_live(ply, prev_move, cur_hash, mate_beval, incoming_rep_bit, 0, 0, 0);
                 break;
             }
 
             // If transposing into a hash already marked as a +-30000 cutoff leaf in DB, end this line immediately
             if (!cfg.re_eval_existing && cfg.eval_threshold_cp > 0 && book.contains(cur_hash)) {
+                ensure_rep_blessing(cur_hash, incoming_rep_bit);
                 const int cached_ev = book.get_black_eval(cur_hash);
                 if (cached_ev >= BOOK_MATE_EVAL || cached_ev <= -BOOK_MATE_EVAL) {
                     ++line_skipped;
@@ -914,10 +1036,115 @@ int main(int argc, char** argv) {
                 }
             }
 
-            // 2. Run 12,800,000-node global search at `b` -> yields BOTH `cur_hash`'s evaluation
-            //    AND diverse greedy candidate evaluations for the next move!
+            const uint64_t step_seed = cfg.rng_seed
+                ^ (static_cast<uint64_t>(line_no) * 0x9E3779B97F4A7C15ULL)
+                ^ (static_cast<uint64_t>(ply + 1) * 0xBF58476D1CE4E5B9ULL)
+                ^ cur_hash;
+
+            // 2A. Fast Trunk Cache Hit (eliminates redundant 12.8M-node searches on already-evaluated trunk nodes)
+            if (!cfg.re_eval_existing && book.contains(cur_hash)) {
+                ensure_rep_blessing(cur_hash, incoming_rep_bit);
+
+                Move cached_chosen = MOVE_NONE;
+                int  cached_child_raw_beval = 0;
+                int  cached_depth = 0;
+                bool trunk_hit = false;
+
+                if (active_margin_cp == 0) {
+                    const auto sit = self_move_cache.find(cur_hash);
+                    if (sit != self_move_cache.end() &&
+                        is_move_legal(b, sit->second.move, b.in_check())) {
+                        cached_chosen          = sit->second.move;
+                        cached_child_raw_beval = sit->second.raw_child_black_eval;
+                        cached_depth           = sit->second.depth;
+                        trunk_hit              = true;
+                    } else if (is_self_turn) {
+                        // Also check if resumed asymmetric DB already has a unique S/G-blessed child here
+                        Move sole_m = MOVE_NONE;
+                        int  sole_beval = 0;
+                        int  blessed_cnt = 0;
+                        for (int i = 0; i < legal.size(); ++i) {
+                            const Move m = legal[i];
+                            b.do_move(m, false);
+                            const uint64_t ch = b.hash();
+                            if (book.contains(ch)) {
+                                const uint8_t cm = book.get_rep_mask(ch);
+                                if ((cm & child_rep_bit) != 0 && cm != BOOK_REP_BOTH) {
+                                    sole_m     = m;
+                                    sole_beval = book.get_black_eval(ch);
+                                    ++blessed_cnt;
+                                }
+                            }
+                            b.undo_move(m);
+                        }
+                        if (blessed_cnt == 1 && sole_m != MOVE_NONE) {
+                            cached_chosen          = sole_m;
+                            cached_child_raw_beval = sole_beval;
+                            trunk_hit              = true;
+                        }
+                    }
+                } else {
+                    const auto oit = opp_cand_cache.find(cur_hash);
+                    if (oit != opp_cand_cache.end() && !oit->second.empty()) {
+                        std::vector<GreedyCandidateMove> cands;
+                        cands.reserve(oit->second.size());
+                        for (auto c : oit->second) {
+                            if (!is_move_legal(b, c.move, b.in_check())) continue;
+                            c.visits = lookup_visits(c.child_hash);
+                            cands.push_back(c);
+                        }
+                        if (cands.size() > 1) {
+                            std::vector<GreedyCandidateMove> non_cycle;
+                            for (const auto& c : cands) {
+                                if (episode_seen.find(c.child_hash) == episode_seen.end()) {
+                                    non_cycle.push_back(c);
+                                }
+                            }
+                            if (!non_cycle.empty()) cands = std::move(non_cycle);
+                        }
+                        if (!cands.empty()) {
+                            const Move pick = select_diverse_greedy_move(cands, ply, active_div_cfg, step_seed);
+                            if (pick != MOVE_NONE && is_move_legal(b, pick, b.in_check())) {
+                                int pick_mover_cp = cands.front().mover_cp;
+                                for (const auto& c : cands) {
+                                    if (c.move == pick) { pick_mover_cp = c.mover_cp; break; }
+                                }
+                                cached_chosen          = pick;
+                                cached_child_raw_beval = (stm == BLACK) ? pick_mover_cp : -pick_mover_cp;
+                                trunk_hit              = true;
+                            }
+                        }
+                    }
+                }
+
+                if (trunk_hit) {
+                    ++line_skipped;
+                    b.do_move(cached_chosen);
+                    hist.push_back(cached_chosen);
+                    prev_move = cached_chosen;
+                    const uint64_t next_h = b.hash();
+                    episode_seen.insert(next_h);
+                    visit_counts[next_h] += 1u;
+                    ensure_rep_blessing(next_h, child_rep_bit);
+
+                    bool child_cutoff = false;
+                    const int stored_child_beval = apply_decisive_cutoff(
+                        cached_child_raw_beval, cfg.eval_threshold_cp, child_cutoff);
+                    const bool is_last_ply = (ply + 1 >= cfg.max_ply);
+
+                    if (child_cutoff || is_last_ply) {
+                        record_position_live(ply + 1, cached_chosen, next_h, stored_child_beval, child_rep_bit,
+                                             cached_depth, 0, 0, child_cutoff, cached_child_raw_beval);
+                        break;
+                    }
+                    incoming_rep_bit = child_rep_bit;
+                    continue;
+                }
+            }
+
+            // 2B. Live 12,800,000-node search at `b`
             const GlobalPlyEval geval = evaluate_global_ply(
-                pool, hist, ply, cfg, visit_counts, episode_seen);
+                pool, hist, active_margin_cp, cfg, visit_counts, episode_seen);
 
             const int ply_ms = static_cast<int>(
                 std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -925,12 +1152,14 @@ int main(int argc, char** argv) {
 
             if (geval.is_declare_win) {
                 const int win_beval = (stm == BLACK) ? +BOOK_MATE_EVAL : -BOOK_MATE_EVAL;
-                record_position_live(ply, prev_move, cur_hash, win_beval, geval.reached_depth, geval.searched_nodes, ply_ms);
+                record_position_live(ply, prev_move, cur_hash, win_beval, incoming_rep_bit,
+                                     geval.reached_depth, geval.searched_nodes, ply_ms);
                 break;
             }
             if (geval.is_resign || geval.candidates.empty()) {
                 const int loss_beval = (stm == BLACK) ? -BOOK_MATE_EVAL : +BOOK_MATE_EVAL;
-                record_position_live(ply, prev_move, cur_hash, loss_beval, geval.reached_depth, geval.searched_nodes, ply_ms);
+                record_position_live(ply, prev_move, cur_hash, loss_beval, incoming_rep_bit,
+                                     geval.reached_depth, geval.searched_nodes, ply_ms);
                 break;
             }
 
@@ -939,14 +1168,12 @@ int main(int argc, char** argv) {
             const int stored_cur_black_eval = apply_decisive_cutoff(
                 raw_cur_black_eval, cfg.eval_threshold_cp, cur_cutoff);
 
-            if (!record_position_live(ply, prev_move, cur_hash, stored_cur_black_eval,
+            if (!record_position_live(ply, prev_move, cur_hash, stored_cur_black_eval, incoming_rep_bit,
                                       geval.reached_depth, geval.searched_nodes, ply_ms,
                                       cur_cutoff, raw_cur_black_eval)) {
                 target_reached = true;
                 break;
             }
-            // If `raw_cur_black_eval > +600` (recorded +30000) or `< -600` (recorded -30000),
-            // terminate `line x` right here and move on to `line x + 1`!
             if (cur_cutoff) {
                 break;
             }
@@ -956,13 +1183,23 @@ int main(int argc, char** argv) {
                 break;
             }
 
-            // 3. Select diverse greedy move within quality margin
-            const uint64_t step_seed = cfg.rng_seed
-                ^ (static_cast<uint64_t>(line_no) * 0x9E3779B97F4A7C15ULL)
-                ^ (static_cast<uint64_t>(ply + 1) * 0xBF58476D1CE4E5B9ULL)
-                ^ cur_hash;
+            // Cache live evaluation for instant trunk traversal on subsequent lines
+            if (!cfg.re_eval_existing) {
+                if (active_margin_cp == 0 && !geval.raw_candidates.empty()) {
+                    const Move bm = geval.raw_candidates.front().move;
+                    const int  bm_cp = geval.raw_candidates.front().mover_cp;
+                    self_move_cache[cur_hash] = CachedSelfMove{
+                        bm, (stm == BLACK) ? bm_cp : -bm_cp, std::max(0, geval.reached_depth - 1)
+                    };
+                } else if (active_margin_cp > 0 && !geval.raw_candidates.empty()) {
+                    opp_cand_cache[cur_hash] = geval.raw_candidates;
+                }
+            }
 
-            const Move chosen = select_diverse_greedy_move(geval.candidates, ply, div_cfg, step_seed);
+            // 3. Select move (pure best move on self turns; diverse near-best move on opponent turns)
+            const Move chosen = (active_margin_cp == 0)
+                ? geval.candidates.front().move
+                : select_diverse_greedy_move(geval.candidates, ply, active_div_cfg, step_seed);
             if (chosen == MOVE_NONE || !is_move_legal(b, chosen, b.in_check())) break;
 
             int chosen_mover_cp = geval.candidates.front().mover_cp;
@@ -977,15 +1214,14 @@ int main(int argc, char** argv) {
             const uint64_t next_h = b.hash();
             episode_seen.insert(next_h);
             visit_counts[next_h] += 1u;
+            ensure_rep_blessing(next_h, child_rep_bit);
 
             bool child_cutoff = false;
             const int stored_child_black_eval = apply_decisive_cutoff(
                 raw_child_black_eval, cfg.eval_threshold_cp, child_cutoff);
             const bool is_last_ply = (ply + 1 >= cfg.max_ply);
 
-            // 4. If the chosen move's Black evaluation exceeds +600 / falls below -600
-            //    (or `max_ply` is reached), record `next_h` (with +-30000 on cutoff)
-            //    and immediately finish `line x` to start the next line!
+            // 4. Immediate +-600 -> +-30000 cutoff or max_ply leaf recording
             if (child_cutoff || is_last_ply) {
                 int leaf_beval = stored_child_black_eval;
                 int leaf_depth = std::max(0, geval.reached_depth - 1);
@@ -1010,13 +1246,15 @@ int main(int argc, char** argv) {
                     }
                 }
 
-                record_position_live(ply + 1, chosen, next_h, leaf_beval, leaf_depth, leaf_nodes, 0,
+                record_position_live(ply + 1, chosen, next_h, leaf_beval, child_rep_bit,
+                                     leaf_depth, leaf_nodes, 0,
                                      child_cutoff && !is_rule_term, raw_child_black_eval);
                 break;
             }
+
+            incoming_rep_bit = child_rep_bit;
         }
 
-        // Deduplicate & sort `winrate_book.db` atomically after each completed greedy line
         std::string save_err;
         if (!book.save_atomic(cfg.book_path, &save_err)) {
             std::cerr << "[BookGen] ERROR saving '" << cfg.book_path << "': " << save_err << "\n";

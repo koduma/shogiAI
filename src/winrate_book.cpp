@@ -37,6 +37,29 @@ int clamp_book_eval(long long v) noexcept {
     return static_cast<int>(v);
 }
 
+const char* rep_mask_suffix(uint8_t mask) noexcept {
+    const uint8_t m = static_cast<uint8_t>(mask & BOOK_REP_BOTH);
+    if (m == BOOK_REP_SENTE) return ",S";
+    if (m == BOOK_REP_GOTE)  return ",G";
+    if (m == BOOK_REP_NONE)  return ",O";
+    return ""; // BOOK_REP_BOTH -> clean 2-column `(hash,black_eval)`
+}
+
+bool parse_rep_mask_token(const std::string& tok, uint8_t& out_mask) noexcept {
+    if (tok.empty()) {
+        out_mask = BOOK_REP_BOTH;
+        return true;
+    }
+    if (tok == "S" || tok == "s" || tok == "1") { out_mask = BOOK_REP_SENTE; return true; }
+    if (tok == "G" || tok == "g" || tok == "2") { out_mask = BOOK_REP_GOTE;  return true; }
+    if (tok == "B" || tok == "b" || tok == "3" || tok == "SG" || tok == "GS") {
+        out_mask = BOOK_REP_BOTH;
+        return true;
+    }
+    if (tok == "O" || tok == "o" || tok == "0") { out_mask = BOOK_REP_NONE;  return true; }
+    return false;
+}
+
 } // namespace
 
 bool WinrateBook::contains(uint64_t hash) const {
@@ -53,18 +76,41 @@ uint32_t WinrateBook::get_sample_count(uint64_t hash) const {
     return (it != sample_counts_.end()) ? it->second : 0u;
 }
 
-void WinrateBook::put(uint64_t hash, int black_eval, uint32_t samples) {
-    table_[hash]         = clamp_book_eval(black_eval);
-    sample_counts_[hash] = std::max<uint32_t>(1u, samples);
+uint8_t WinrateBook::get_rep_mask(uint64_t hash) const {
+    const auto it = rep_masks_.find(hash);
+    return (it != rep_masks_.end()) ? it->second : BOOK_REP_BOTH;
 }
 
-int WinrateBook::merge_eval_result(uint64_t hash, int new_black_eval, uint32_t weight) {
+void WinrateBook::add_rep_mask(uint64_t hash, uint8_t mask) {
+    const uint8_t clean = static_cast<uint8_t>(mask & BOOK_REP_BOTH);
+    const auto it = rep_masks_.find(hash);
+    if (it != rep_masks_.end()) {
+        it->second = static_cast<uint8_t>(it->second | clean);
+    } else if (contains(hash)) {
+        rep_masks_[hash] = clean;
+    }
+}
+
+void WinrateBook::put(uint64_t hash, int black_eval, uint32_t samples, uint8_t rep_mask) {
+    const uint8_t clean_mask = static_cast<uint8_t>(rep_mask & BOOK_REP_BOTH);
+    const auto rit = rep_masks_.find(hash);
+    const uint8_t merged_mask = (rit != rep_masks_.end())
+        ? static_cast<uint8_t>(rit->second | clean_mask)
+        : clean_mask;
+    table_[hash]         = clamp_book_eval(black_eval);
+    sample_counts_[hash] = std::max<uint32_t>(1u, samples);
+    rep_masks_[hash]     = merged_mask;
+}
+
+int WinrateBook::merge_eval_result(uint64_t hash, int new_black_eval, uint32_t weight, uint8_t rep_mask) {
     const int clamped_new = clamp_book_eval(new_black_eval);
     const uint32_t add_n = std::max<uint32_t>(1u, weight);
+    const uint8_t clean_mask = static_cast<uint8_t>(rep_mask & BOOK_REP_BOTH);
     const auto it = table_.find(hash);
     if (it == table_.end()) {
         table_[hash]         = clamped_new;
         sample_counts_[hash] = add_n;
+        rep_masks_[hash]     = clean_mask;
         return clamped_new;
     }
     const uint32_t prev_n = std::max<uint32_t>(1u, get_sample_count(hash));
@@ -74,6 +120,7 @@ int WinrateBook::merge_eval_result(uint64_t hash, int new_black_eval, uint32_t w
     const int merged      = clamp_book_eval(std::llround(numer / static_cast<double>(tot_n)));
     it->second            = merged;
     sample_counts_[hash]  = static_cast<uint32_t>(std::min<uint64_t>(tot_n, UINT32_MAX));
+    rep_masks_[hash]      = static_cast<uint8_t>(get_rep_mask(hash) | clean_mask);
     return merged;
 }
 
@@ -86,6 +133,7 @@ bool WinrateBook::load(const std::string& path, std::string* err_out) {
 
     table_.clear();
     sample_counts_.clear();
+    rep_masks_.clear();
     std::string line;
     size_t line_no = 0;
     while (std::getline(ifs, line)) {
@@ -108,8 +156,9 @@ bool WinrateBook::load(const std::string& path, std::string* err_out) {
         }
 
         std::istringstream iss(body);
-        std::string h_tok, eval_tok;
+        std::string h_tok, eval_tok, rep_tok;
         if (!(iss >> h_tok >> eval_tok)) continue;
+        iss >> rep_tok;
 
         try {
             uint64_t h = 0;
@@ -136,8 +185,19 @@ bool WinrateBook::load(const std::string& path, std::string* err_out) {
                 eval_cp = clamp_book_eval(std::llround(d));
             }
 
+            uint8_t rmask = BOOK_REP_BOTH;
+            if (!parse_rep_mask_token(rep_tok, rmask)) {
+                throw std::invalid_argument("bad rep token");
+            }
+
+            const auto rit = rep_masks_.find(h);
+            const uint8_t final_mask = (rit != rep_masks_.end())
+                ? static_cast<uint8_t>(rit->second | rmask)
+                : rmask;
+
             table_[h]         = eval_cp;
             sample_counts_[h] = 1u;
+            rep_masks_[h]     = final_mask;
         } catch (...) {
             if (err_out) {
                 std::ostringstream oss;
@@ -158,14 +218,15 @@ bool WinrateBook::save_atomic(const std::string& path, std::string* err_out) con
             if (err_out) *err_out = "Cannot write temporary book file: " + tmp_path;
             return false;
         }
-        ofs << "# ShogiAI Evaluation Book DB (hash,black_eval)\n";
+        ofs << "# ShogiAI Evaluation Book DB (hash,black_eval[,S/G/O])\n";
         std::vector<std::pair<uint64_t, int>> sorted_rows(table_.begin(), table_.end());
         std::sort(sorted_rows.begin(), sorted_rows.end(),
                   [](const auto& a, const auto& b) { return a.first < b.first; });
 
         for (const auto& kv : sorted_rows) {
+            const uint8_t rmask = get_rep_mask(kv.first);
             ofs << "0x" << std::hex << std::setw(16) << std::setfill('0') << kv.first
-                << std::dec << "," << kv.second << "\n";
+                << std::dec << "," << kv.second << rep_mask_suffix(rmask) << "\n";
         }
         ofs.flush();
         if (!ofs.good()) {
@@ -188,12 +249,12 @@ bool WinrateBook::save_atomic(const std::string& path, std::string* err_out) con
     return true;
 }
 
-bool WinrateBook::append_record(const std::string& path, uint64_t hash, int black_eval) {
+bool WinrateBook::append_record(const std::string& path, uint64_t hash, int black_eval, uint8_t rep_mask) {
     std::ofstream ofs(path, std::ios::binary | std::ios::app);
     if (!ofs.is_open()) return false;
     std::ostringstream oss;
     oss << "0x" << std::hex << std::setw(16) << std::setfill('0') << hash
-        << std::dec << "," << clamp_book_eval(black_eval) << "\n";
+        << std::dec << "," << clamp_book_eval(black_eval) << rep_mask_suffix(rep_mask) << "\n";
     ofs << oss.str();
     ofs.flush();
     return ofs.good();
@@ -223,10 +284,13 @@ struct MemoVal {
 
 struct MinimaxCtx {
     const WinrateBook& book;
+    Color              us_color;
+    uint8_t            our_rep_bit;
     uint64_t           visited_nodes = 0;
     std::vector<uint64_t> path_stack{};
     std::unordered_map<MemoKey, MemoVal, MemoKeyHash> exact_memo{};
-    explicit MinimaxCtx(const WinrateBook& b) : book(b) {}
+    MinimaxCtx(const WinrateBook& b, Color us, uint8_t rep_bit)
+        : book(b), us_color(us), our_rep_bit(rep_bit) {}
 };
 
 bool is_better_minimax_move(bool is_black,
@@ -252,7 +316,7 @@ bool is_better_minimax_move(bool is_black,
     return false;
 }
 
-// Minimax over `book` with GHI-safe DAG memoization and repetition/cycle safety
+// Repertoire-isolated minimax over `book` with GHI-safe DAG memoization & cycle safety
 MemoVal book_minimax_rec(MinimaxCtx& ctx, Board& board, int rem_depth, int ply_from_root) {
     ++ctx.visited_nodes;
     const uint64_t h = board.hash();
@@ -288,6 +352,9 @@ MemoVal book_minimax_rec(MinimaxCtx& ctx, Board& board, int rem_depth, int ply_f
         return {mate_beval, {}, false};
     }
 
+    const Color stm = board.side_to_move();
+    const bool is_our_turn = (stm == ctx.us_color);
+
     std::vector<std::pair<Move, int>> book_children;
     book_children.reserve(static_cast<size_t>(legal.size()));
     for (int i = 0; i < legal.size(); ++i) {
@@ -295,7 +362,11 @@ MemoVal book_minimax_rec(MinimaxCtx& ctx, Board& board, int rem_depth, int ply_f
         board.do_move(m, false);
         const uint64_t ch = board.hash();
         if (ctx.book.contains(ch)) {
-            book_children.push_back({m, ctx.book.get_black_eval(ch, 0)});
+            // On OUR turn: strictly consider moves blessed for our repertoire (`margin=0` best moves).
+            // On OPPONENT'S turn: consider ALL recorded DB moves to defend against worst-case replies.
+            if (!is_our_turn || (ctx.book.get_rep_mask(ch) & ctx.our_rep_bit) != 0) {
+                book_children.push_back({m, ctx.book.get_black_eval(ch, 0)});
+            }
         }
         board.undo_move(m);
     }
@@ -304,7 +375,7 @@ MemoVal book_minimax_rec(MinimaxCtx& ctx, Board& board, int rem_depth, int ply_f
         return {self_beval, {}, false};
     }
 
-    const bool is_black = (board.side_to_move() == BLACK);
+    const bool is_black = (stm == BLACK);
     std::sort(book_children.begin(), book_children.end(),
               [is_black](const auto& a, const auto& b) {
                   return is_black ? (a.second > b.second) : (a.second < b.second);
@@ -371,28 +442,30 @@ BookMinimaxResult WinrateBook::search_minimax(Board& board,
         return res;
     }
 
+    const Color stm = board.side_to_move();
+    const bool is_black = (stm == BLACK);
+    const uint8_t our_rep_bit = is_black ? BOOK_REP_SENTE : BOOK_REP_GOTE;
+
     std::vector<std::pair<Move, int>> root_children;
     root_children.reserve(static_cast<size_t>(legal.size()));
     for (int i = 0; i < legal.size(); ++i) {
         const Move m = legal[i];
         board.do_move(m, false);
         const uint64_t ch = board.hash();
-        if (contains(ch)) {
+        if (contains(ch) && (get_rep_mask(ch) & our_rep_bit) != 0) {
             root_children.push_back({m, get_black_eval(ch, 0)});
         }
         board.undo_move(m);
     }
 
     if (root_children.empty()) {
-        // Current hash is a leaf in the DB with 0 recorded continuations -> hand off to external engine
+        // Current hash has 0 repertoire-blessed continuations for our side -> hand off to external engine!
         return res;
     }
 
     const int clamped_depth = std::clamp(max_depth, 1, 512);
-    const Color stm = board.side_to_move();
-    const bool is_black = (stm == BLACK);
 
-    MinimaxCtx ctx(*this);
+    MinimaxCtx ctx(*this, stm, our_rep_bit);
     ++ctx.visited_nodes; // count root
     ctx.path_stack.push_back(root_hash);
 
