@@ -1605,6 +1605,57 @@ static void test_winrate_book_merge_and_append_format() {
     std::remove(tmp_path.c_str());
 }
 
+
+static void test_elo_stats_and_confidence_intervals() {
+    CHECK_EQ(DEFAULT_BOOK_MINIMAX_DEPTH, 200);
+
+    // 1. Exact 50% score -> 0.0 Elo, symmetric 95% CI, 50% LOS
+    {
+        const EloStats s = compute_elo_stats(50, 0, 50);
+        CHECK_EQ(s.games, 100);
+        CHECK(s.elo_finite && s.ci_lo_finite && s.ci_hi_finite);
+        CHECK(std::abs(s.winrate - 0.5) < 1e-12);
+        CHECK(std::abs(s.elo_diff) < 1e-9);
+        CHECK(std::abs(s.elo_ci95_lo + s.elo_ci95_hi) < 1e-9);
+        CHECK(s.elo_half_span > 60.0 && s.elo_half_span < 75.0);
+        CHECK(std::abs(s.los_base - 0.5) < 1e-9);
+    }
+
+    // 2. Anti-symmetry: 25W-10D-65L vs 65W-10D-25L
+    {
+        const EloStats weak   = compute_elo_stats(25, 10, 65);
+        const EloStats strong = compute_elo_stats(65, 10, 25);
+        CHECK(weak.elo_finite && strong.elo_finite);
+        CHECK(weak.elo_diff < -140.0 && weak.elo_diff > -155.0);
+        CHECK(std::abs(weak.elo_diff + strong.elo_diff) < 1e-9);
+        CHECK(std::abs(weak.elo_ci95_lo + strong.elo_ci95_hi) < 1e-9);
+        CHECK(std::abs(weak.elo_ci95_hi + strong.elo_ci95_lo) < 1e-9);
+        CHECK(weak.los_base > 0.9999);
+    }
+
+    // 3. Draw variance reduction: 50W-100D-50L has strictly tighter 95% CI than 100W-0D-100L
+    {
+        const EloStats with_draws = compute_elo_stats(50, 100, 50);
+        const EloStats no_draws   = compute_elo_stats(100, 0, 100);
+        CHECK(with_draws.elo_half_span < no_draws.elo_half_span * 0.75);
+    }
+
+    // 4. Shutout boundaries: 0W-0D-20L gives -inf point Elo and finite 95% upper Wilson bound
+    {
+        const EloStats zero_w = compute_elo_stats(0, 0, 20);
+        CHECK(!zero_w.elo_finite);
+        CHECK(!zero_w.ci_lo_finite);
+        CHECK(zero_w.ci_hi_finite);
+        CHECK(zero_w.elo_ci95_hi < -250.0);
+
+        const EloStats all_w = compute_elo_stats(20, 0, 0);
+        CHECK(!all_w.elo_finite);
+        CHECK(all_w.ci_lo_finite);
+        CHECK(!all_w.ci_hi_finite);
+        CHECK(std::abs(all_w.elo_ci95_lo + zero_w.elo_ci95_hi) < 1e-9);
+    }
+}
+
 static void test_real_nnue_if_present() {
     if (get_eval_family() != EvalFamily::SFNN_NNUE) return;
     Board b;
@@ -1687,6 +1738,7 @@ int main() {
     test_winrate_book_db_and_minimax();
     test_greedy_diverse_move_selection();
     test_winrate_book_merge_and_append_format();
+    test_elo_stats_and_confidence_intervals();
 
     std::cout << "\n=== Test results: "
               << g_pass << " passed, "
