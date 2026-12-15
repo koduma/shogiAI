@@ -1,4 +1,5 @@
-<img width="1917" height="1028" alt="shogiAI" src="https://github.com/user-attachments/assets/f321328e-3441-4f3b-b055-62244f09fa99" />
+<img width="1914" height="1006" alt="shogiAI" src="https://github.com/user-attachments/assets/79c0b4a9-210a-4884-9998-6b32e41ee8b6" />
+
 
 
 # ShogiAI
