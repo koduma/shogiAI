@@ -351,7 +351,12 @@ struct StreakMineReport {
 // ============================================================================
 class WinrateBook {
 public:
-    void   clear() { table_.clear(); sample_counts_.clear(); rep_masks_.clear(); }
+    void clear() {
+        table_.clear();
+        sample_counts_.clear();
+        rep_masks_.clear();
+        invalidate_runtime_cache();
+    }
     size_t size() const { return table_.size(); }
     bool   empty() const { return table_.empty(); }
 
@@ -377,13 +382,7 @@ public:
     static bool append_record(const std::string& path, uint64_t hash, int black_eval,
                               uint8_t rep_mask = BOOK_REP_BOTH);
 
-    // Repertoire-aware minimax search strictly within recorded entries in `table_`:
-    //   - On root player's turns (`stm == root_stm`), only moves blessed for root player's
-    //     repertoire (`BOOK_REP_SENTE` for Black, `BOOK_REP_GOTE` for White) are eligible.
-    //   - On opponent's turns (`stm != root_stm`), ALL recorded DB moves are searched so
-    //     minimax evaluates against the opponent's strongest reply.
-    //   - If `board.hash()` is not in `table_`, or has 0 blessed continuations for `root_stm`,
-    //     returns `in_book = false` so `winrate_book_player` hands off to the external engine.
+    // Repertoire-aware minimax search strictly within recorded entries in `table_`
     BookMinimaxResult search_minimax(Board& board,
                                      int max_depth = DEFAULT_BOOK_MINIMAX_DEPTH,
                                      int random_margin_cp = 0,
@@ -391,22 +390,12 @@ public:
                                      int draw_contempt_cp = 20,
                                      int depth_bonus_cp = 0) const;
 
-    // Execute at most ONE uncached engine evaluation along the current `search_minimax` PV
-    // starting from `root_hist` (moves from `startpos`):
-    //   - Skips any already-cached `verified_pv1_cache` opponent nodes in 0 us.
-    //   - Immediately inserts a missing opponent 1st-best reply (`PLUGGED_OPPONENT_PV1`) or
-    //     extends a truncated non-cutoff PV leaf (`EXTENDED_LEAF`), or returns `CERTIFIED`
-    //     once the entire active minimax PV from `root_hist` is 100% hole-free.
     PvRepairStepReport step_certify_root_pv(
         PvHoleFixSession& sess,
         const std::vector<Move>& root_hist,
         const std::function<PvBestEvalQueryResult(const Board&, const std::vector<Move>&)>& eval_fn,
         const std::function<void(uint64_t, int, uint8_t)>& on_record_fn = {});
 
-    // Mine a targeted 0-margin 12.8M-node winning trunk from a self-play loss/draw counterexample:
-    //   - Pins the deviating opponent node's true 12.8M-node PV1 reply so fake main lines never form.
-    //   - Extends at most `cfg.extend_plies` plies (or `remaining_eval_budget` evals) and stops
-    //     immediately upon reaching `+-cfg.cutoff_threshold_cp` (`+-30000`).
     StreakMineReport mine_counterexample_line(
         StreakMineSession& sess,
         const StreakCounterexampleConfig& cfg,
@@ -422,8 +411,40 @@ public:
     const std::unordered_map<uint64_t, int>&     entries()   const { return table_; }
     const std::unordered_map<uint64_t, uint8_t>& rep_masks() const { return rep_masks_; }
 
+    struct CachedBookEdge {
+        Move     move       = MOVE_NONE;
+        uint64_t child_hash = 0;
+    };
+
+    struct CachedNodeMeta {
+        std::vector<CachedBookEdge> edges;
+        Color stm          = BLACK;
+        bool  is_checkmate = false;
+    };
+
+    struct SolvedNodeVal {
+        int      black_eval       = 0;
+        int      rank_beval       = 0;
+        int      imm_eval         = 0;
+        Move     best_move        = MOVE_NONE;
+        uint64_t best_child_hash  = 0;
+        uint16_t pv_len           = 0;
+        bool     pv_ends_in_cycle = false;
+    };
+
+    const CachedNodeMeta& get_cached_node_meta(Board& board, uint64_t h) const;
+    void invalidate_runtime_cache() const {
+        node_meta_cache_.clear();
+        solved_cache_.clear();
+        solved_cfg_key_ = 0;
+    }
+
 private:
     std::unordered_map<uint64_t, int>      table_;
     std::unordered_map<uint64_t, uint32_t> sample_counts_;
     std::unordered_map<uint64_t, uint8_t>  rep_masks_;
+
+    mutable std::unordered_map<uint64_t, CachedNodeMeta> node_meta_cache_;
+    mutable std::unordered_map<uint64_t, SolvedNodeVal>  solved_cache_;
+    mutable uint64_t                                     solved_cfg_key_ = 0;
 };

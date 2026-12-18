@@ -125,9 +125,13 @@ void WinrateBook::add_rep_mask(uint64_t hash, uint8_t mask) {
     const uint8_t clean = static_cast<uint8_t>(mask & BOOK_REP_BOTH);
     const auto it = rep_masks_.find(hash);
     if (it != rep_masks_.end()) {
-        it->second = static_cast<uint8_t>(it->second | clean);
+        if ((it->second & clean) != clean) {
+            it->second = static_cast<uint8_t>(it->second | clean);
+            invalidate_runtime_cache();
+        }
     } else if (contains(hash)) {
         rep_masks_[hash] = clean;
+        invalidate_runtime_cache();
     }
 }
 
@@ -141,6 +145,7 @@ void WinrateBook::put(uint64_t hash, int black_eval, uint32_t samples, uint8_t r
     table_[hash]         = clamp_book_eval(black_eval);
     sample_counts_[hash] = std::max<uint32_t>(1u, samples);
     rep_masks_[hash]     = merged_mask;
+    invalidate_runtime_cache();
 }
 
 int WinrateBook::merge_eval_result(uint64_t hash, int new_black_eval, uint32_t weight, uint8_t rep_mask) {
@@ -148,6 +153,7 @@ int WinrateBook::merge_eval_result(uint64_t hash, int new_black_eval, uint32_t w
     const uint32_t add_n = std::max<uint32_t>(1u, weight);
     const uint8_t clean_mask = static_cast<uint8_t>(rep_mask & BOOK_REP_BOTH);
     const auto it = table_.find(hash);
+    invalidate_runtime_cache();
     if (it == table_.end()) {
         table_[hash]         = clamped_new;
         sample_counts_[hash] = add_n;
@@ -165,6 +171,32 @@ int WinrateBook::merge_eval_result(uint64_t hash, int new_black_eval, uint32_t w
     return merged;
 }
 
+const WinrateBook::CachedNodeMeta&
+WinrateBook::get_cached_node_meta(Board& board, uint64_t h) const {
+    const auto it = node_meta_cache_.find(h);
+    if (it != node_meta_cache_.end()) {
+        return it->second;
+    }
+    CachedNodeMeta meta{};
+    meta.stm = board.side_to_move();
+    MoveList legal;
+    generate_legal_moves(board, legal);
+    if (legal.empty()) {
+        meta.is_checkmate = true;
+    } else {
+        for (int i = 0; i < legal.size(); ++i) {
+            const Move m = legal[i];
+            board.do_move(m, false);
+            const uint64_t ch = board.hash();
+            if (table_.find(ch) != table_.end()) {
+                meta.edges.push_back(CachedBookEdge{m, ch});
+            }
+            board.undo_move(m);
+        }
+    }
+    return node_meta_cache_.emplace(h, std::move(meta)).first->second;
+}
+
 bool WinrateBook::load(const std::string& path, std::string* err_out) {
     std::ifstream ifs(path);
     if (!ifs.is_open()) {
@@ -175,6 +207,8 @@ bool WinrateBook::load(const std::string& path, std::string* err_out) {
     table_.clear();
     sample_counts_.clear();
     rep_masks_.clear();
+    invalidate_runtime_cache();
+
     std::string line;
     size_t line_no = 0;
     while (std::getline(ifs, line)) {
@@ -248,6 +282,8 @@ bool WinrateBook::load(const std::string& path, std::string* err_out) {
             return false;
         }
     }
+    node_meta_cache_.reserve(table_.size());
+    solved_cache_.reserve(table_.size());
     return true;
 }
 
@@ -304,40 +340,6 @@ bool WinrateBook::append_record(const std::string& path, uint64_t hash, int blac
 
 namespace {
 
-struct MemoKey {
-    uint64_t hash;
-    int      rem_depth;
-    bool operator==(const MemoKey& o) const {
-        return hash == o.hash && rem_depth == o.rem_depth;
-    }
-};
-
-struct MemoKeyHash {
-    size_t operator()(const MemoKey& k) const {
-        return static_cast<size_t>(k.hash ^ (static_cast<uint64_t>(k.rem_depth) * 0x9E3779B97F4A7C15ULL));
-    }
-};
-
-struct MemoVal {
-    int               black_eval       = 0;
-    std::vector<Move> pv{};
-    int               min_cycle_idx    = INT_MAX; // Tarjan stack index of highest ancestor reached via back-edge
-    bool              pv_ends_in_cycle = false;
-};
-
-struct MinimaxCtx {
-    const WinrateBook& book;
-    Color              us_color;
-    uint8_t            our_rep_bit;
-    int                draw_black_eval;
-    int                depth_bonus_cp;
-    uint64_t           visited_nodes = 0;
-    std::vector<uint64_t> path_stack{};
-    std::unordered_map<MemoKey, MemoVal, MemoKeyHash> exact_memo{};
-    MinimaxCtx(const WinrateBook& b, Color us, uint8_t rep_bit, int draw_beval, int dbonus_cp)
-        : book(b), us_color(us), our_rep_bit(rep_bit), draw_black_eval(draw_beval), depth_bonus_cp(dbonus_cp) {}
-};
-
 int compute_selection_rank_beval(bool is_black, bool is_our_turn,
                                  int black_eval, size_t pv_len,
                                  bool ends_in_cycle, int depth_bonus_cp) {
@@ -371,124 +373,252 @@ bool is_better_minimax_move(bool is_black,
     return false;
 }
 
-// Repertoire-isolated minimax over `book` with Tarjan GHI-safe O(V+E) DAG memoization & draw contempt
-MemoVal book_minimax_rec(MinimaxCtx& ctx, Board& board, int rem_depth, int ply_from_root) {
-    ++ctx.visited_nodes;
-    const uint64_t h = board.hash();
-    const int rule_mate_here = BOOK_RULE_MATE_EVAL - std::min(999, ply_from_root);
+struct SccSolverCtx {
+    const WinrateBook& book;
+    Color              us_color;
+    uint8_t            our_rep_bit;
+    int                draw_black_eval;
+    int                depth_bonus_cp;
+    int                max_depth;
+    uint64_t           visited_nodes = 0;
 
-    const RepetitionResult rep = board.repetition_result();
-    if (rep == RepetitionResult::DRAW) {
-        return {ctx.draw_black_eval, {}, 0, true};
-    } else if (rep == RepetitionResult::SIDE_TO_MOVE_WINS) {
-        return {board.side_to_move() == BLACK ? +rule_mate_here : -rule_mate_here, {}, 0, false};
-    } else if (rep == RepetitionResult::SIDE_TO_MOVE_LOSES) {
-        return {board.side_to_move() == BLACK ? -rule_mate_here : +rule_mate_here, {}, 0, false};
+    std::unordered_map<uint64_t, WinrateBook::SolvedNodeVal>&        solved;
+    std::unordered_map<uint64_t, int>                                disc;
+    std::unordered_map<uint64_t, int>                                low;
+    std::unordered_set<uint64_t>                                     on_stack;
+    std::vector<uint64_t>                                            tarjan_stack;
+    std::unordered_map<uint64_t, const WinrateBook::CachedNodeMeta*> meta_ptr;
+    int                                                              timer = 0;
+
+    SccSolverCtx(const WinrateBook& b, Color us, uint8_t rep_bit, int draw_beval,
+                 int dbonus_cp, int max_d,
+                 std::unordered_map<uint64_t, WinrateBook::SolvedNodeVal>& sol)
+        : book(b), us_color(us), our_rep_bit(rep_bit),
+          draw_black_eval(draw_beval), depth_bonus_cp(dbonus_cp),
+          max_depth(max_d), solved(sol) {
+        tarjan_stack.reserve(256);
     }
-    for (size_t idx = 0; idx < ctx.path_stack.size(); ++idx) {
-        if (ctx.path_stack[idx] == h) {
-            return {ctx.draw_black_eval, {}, static_cast<int>(idx), true};
+};
+
+void solve_scc_component(SccSolverCtx& ctx, const std::vector<uint64_t>& comp) {
+    if (comp.size() == 1) {
+        const uint64_t u = comp[0];
+        const auto* mp = ctx.meta_ptr[u];
+        const Color stm = mp->stm;
+        const bool is_black    = (stm == BLACK);
+        const bool is_our_turn = (stm == ctx.us_color);
+
+        if (mp->is_checkmate) {
+            const int mate_beval = is_black ? -BOOK_RULE_MATE_EVAL : +BOOK_RULE_MATE_EVAL;
+            ctx.solved[u] = {mate_beval, mate_beval, mate_beval, MOVE_NONE, 0, 0, false};
+            return;
         }
-    }
 
-    const MemoKey mk{h, rem_depth};
-    const auto mit = ctx.exact_memo.find(mk);
-    if (mit != ctx.exact_memo.end()) {
-        return mit->second;
-    }
+        WinrateBook::SolvedNodeVal best{};
+        bool has_best = false;
+        for (const auto& ed : mp->edges) {
+            if (is_our_turn && (ctx.book.get_rep_mask(ed.child_hash) & ctx.our_rep_bit) == 0) {
+                continue;
+            }
+            const int imm_eval = ctx.book.get_black_eval(ed.child_hash, 0);
+            int child_beval = ctx.draw_black_eval;
+            uint16_t child_pv_len = 0;
+            bool child_cyc = true;
+            if (ed.child_hash != u) {
+                const auto sit = ctx.solved.find(ed.child_hash);
+                if (sit != ctx.solved.end()) {
+                    child_beval  = sit->second.black_eval;
+                    child_pv_len = sit->second.pv_len;
+                    child_cyc    = sit->second.pv_ends_in_cycle;
+                } else {
+                    child_beval  = imm_eval;
+                    child_pv_len = 0;
+                    child_cyc    = false;
+                }
+            }
+            const size_t cand_len = static_cast<size_t>(child_pv_len) + 1;
+            const int cand_rank = compute_selection_rank_beval(
+                is_black, is_our_turn, child_beval, cand_len, child_cyc, ctx.depth_bonus_cp);
 
-    const int self_beval = ctx.book.get_black_eval(h, 0);
-    if (rem_depth <= 0) {
-        return {self_beval, {}, INT_MAX, false};
-    }
-
-    MoveList legal;
-    generate_legal_moves(board, legal);
-    if (legal.empty()) {
-        const int mate_beval = (board.side_to_move() == BLACK) ? -rule_mate_here : +rule_mate_here;
-        return {mate_beval, {}, INT_MAX, false};
-    }
-
-    const Color stm = board.side_to_move();
-    const bool is_our_turn = (stm == ctx.us_color);
-
-    std::vector<std::pair<Move, int>> book_children;
-    book_children.reserve(static_cast<size_t>(legal.size()));
-    for (int i = 0; i < legal.size(); ++i) {
-        const Move m = legal[i];
-        board.do_move(m, false);
-        const uint64_t ch = board.hash();
-        if (ctx.book.contains(ch)) {
-            // On OUR turn: strictly consider moves blessed for our repertoire (`margin=0` best moves).
-            // On OPPONENT'S turn: consider ALL recorded DB moves to defend against worst-case replies.
-            if (!is_our_turn || (ctx.book.get_rep_mask(ch) & ctx.our_rep_bit) != 0) {
-                book_children.push_back({m, ctx.book.get_black_eval(ch, 0)});
+            if (is_better_minimax_move(is_black,
+                                       cand_rank, imm_eval, cand_len,
+                                       best.rank_beval, best.imm_eval, best.pv_len,
+                                       has_best)) {
+                has_best              = true;
+                best.black_eval       = child_beval;
+                best.rank_beval       = cand_rank;
+                best.imm_eval         = imm_eval;
+                best.best_move        = ed.move;
+                best.best_child_hash  = ed.child_hash;
+                best.pv_len           = static_cast<uint16_t>(std::min<size_t>(cand_len, 65534));
+                best.pv_ends_in_cycle = child_cyc;
             }
         }
-        board.undo_move(m);
+        if (!has_best) {
+            const int self_ev = ctx.book.get_black_eval(u, 0);
+            ctx.solved[u] = {self_ev, self_ev, self_ev, MOVE_NONE, 0, 0, false};
+        } else {
+            ctx.solved[u] = best;
+        }
+        return;
     }
 
-    if (book_children.empty()) {
-        return {self_beval, {}, INT_MAX, false};
+    for (uint64_t u : comp) {
+        const auto* mp = ctx.meta_ptr[u];
+        const bool is_black    = (mp->stm == BLACK);
+        const bool is_our_turn = (mp->stm == ctx.us_color);
+        const int rank_draw = compute_selection_rank_beval(
+            is_black, is_our_turn, ctx.draw_black_eval, 0, true, ctx.depth_bonus_cp);
+        ctx.solved[u] = {ctx.draw_black_eval, rank_draw, ctx.draw_black_eval, MOVE_NONE, 0, 0, true};
     }
 
-    const bool is_black = (stm == BLACK);
-    std::sort(book_children.begin(), book_children.end(),
-              [is_black](const auto& a, const auto& b) {
-                  return is_black ? (a.second > b.second) : (a.second < b.second);
-              });
+    const size_t max_iters = comp.size() + 8;
+    std::vector<WinrateBook::SolvedNodeVal> next_vals(comp.size());
+    for (size_t iter = 0; iter < max_iters; ++iter) {
+        bool changed = false;
+        for (size_t idx = 0; idx < comp.size(); ++idx) {
+            const uint64_t u = comp[idx];
+            const auto* mp = ctx.meta_ptr[u];
+            const bool is_black    = (mp->stm == BLACK);
+            const bool is_our_turn = (mp->stm == ctx.us_color);
 
-    const int my_stack_idx = static_cast<int>(ctx.path_stack.size());
-    ctx.path_stack.push_back(h);
+            WinrateBook::SolvedNodeVal best{};
+            bool has_best = false;
 
-    int  best_beval      = is_black ? -(BOOK_RULE_MATE_EVAL + 1) : +(BOOK_RULE_MATE_EVAL + 1);
-    int  best_rank_beval = best_beval;
-    int  best_imm        = best_beval;
-    bool has_best        = false;
-    bool best_cyc        = false;
-    int  min_cyc         = INT_MAX;
-    std::vector<Move> best_pv;
+            for (const auto& ed : mp->edges) {
+                if (is_our_turn && (ctx.book.get_rep_mask(ed.child_hash) & ctx.our_rep_bit) == 0) {
+                    continue;
+                }
+                const int imm_eval = ctx.book.get_black_eval(ed.child_hash, 0);
+                const auto sit = ctx.solved.find(ed.child_hash);
+                int child_beval = imm_eval;
+                uint16_t child_pv_len = 0;
+                bool child_cyc = false;
+                if (sit != ctx.solved.end()) {
+                    child_beval  = sit->second.black_eval;
+                    child_pv_len = sit->second.pv_len;
+                    child_cyc    = sit->second.pv_ends_in_cycle;
+                }
 
-    for (const auto& cand : book_children) {
-        const Move m        = cand.first;
-        const int  imm_eval = cand.second;
+                const size_t raw_len  = static_cast<size_t>(child_pv_len) + 1;
+                const size_t cand_len = child_cyc ? std::min<size_t>(raw_len, comp.size()) : raw_len;
+                const int cand_rank = compute_selection_rank_beval(
+                    is_black, is_our_turn, child_beval, cand_len, child_cyc, ctx.depth_bonus_cp);
 
-        board.do_move(m);
-        MemoVal child_val = book_minimax_rec(ctx, board, rem_depth - 1, ply_from_root + 1);
-        board.undo_move(m);
+                if (is_better_minimax_move(is_black,
+                                           cand_rank, imm_eval, cand_len,
+                                           best.rank_beval, best.imm_eval, best.pv_len,
+                                           has_best)) {
+                    has_best              = true;
+                    best.black_eval       = child_beval;
+                    best.rank_beval       = cand_rank;
+                    best.imm_eval         = imm_eval;
+                    best.best_move        = ed.move;
+                    best.best_child_hash  = ed.child_hash;
+                    best.pv_len           = static_cast<uint16_t>(std::min<size_t>(cand_len, 65534));
+                    best.pv_ends_in_cycle = child_cyc;
+                }
+            }
+            if (!has_best) {
+                const int self_ev = ctx.book.get_black_eval(u, 0);
+                best = {self_ev, self_ev, self_ev, MOVE_NONE, 0, 0, false};
+            }
+            next_vals[idx] = best;
+        }
+        for (size_t idx = 0; idx < comp.size(); ++idx) {
+            const uint64_t u = comp[idx];
+            const auto& prev = ctx.solved[u];
+            const auto& cur  = next_vals[idx];
+            if (prev.black_eval != cur.black_eval ||
+                prev.best_move != cur.best_move ||
+                prev.pv_ends_in_cycle != cur.pv_ends_in_cycle ||
+                (!cur.pv_ends_in_cycle && prev.pv_len != cur.pv_len)) {
+                ctx.solved[u] = cur;
+                changed = true;
+            }
+        }
+        if (!changed) break;
+    }
+}
 
-        min_cyc = std::min(min_cyc, child_val.min_cycle_idx);
-        const size_t cand_len = child_val.pv.size() + 1;
-        const int cand_rank_beval = compute_selection_rank_beval(
-            is_black, is_our_turn, child_val.black_eval, cand_len,
-            child_val.pv_ends_in_cycle, ctx.depth_bonus_cp);
+void tarjan_solve_dfs(SccSolverCtx& ctx, Board& board, int depth_from_root) {
+    const uint64_t u = board.hash();
+    if (ctx.solved.find(u) != ctx.solved.end()) {
+        return;
+    }
+    ++ctx.visited_nodes;
 
-        if (is_better_minimax_move(is_black,
-                                   cand_rank_beval, imm_eval, cand_len,
-                                   best_rank_beval, best_imm, best_pv.size(),
-                                   has_best)) {
-            has_best        = true;
-            best_beval      = child_val.black_eval;
-            best_rank_beval = cand_rank_beval;
-            best_imm        = imm_eval;
-            best_cyc        = child_val.pv_ends_in_cycle;
-            best_pv.clear();
-            best_pv.push_back(m);
-            for (Move pm : child_val.pv) best_pv.push_back(pm);
+    const int d = ++ctx.timer;
+    ctx.disc[u] = d;
+    ctx.low[u]  = d;
+    ctx.tarjan_stack.push_back(u);
+    ctx.on_stack.insert(u);
+
+    const auto& meta = ctx.book.get_cached_node_meta(board, u);
+    ctx.meta_ptr[u] = &meta;
+
+    const bool is_our_turn = (meta.stm == ctx.us_color);
+    if (!meta.is_checkmate && depth_from_root < ctx.max_depth) {
+        for (const auto& ed : meta.edges) {
+            if (is_our_turn && (ctx.book.get_rep_mask(ed.child_hash) & ctx.our_rep_bit) == 0) {
+                continue;
+            }
+            const uint64_t v = ed.child_hash;
+            if (ctx.solved.find(v) != ctx.solved.end()) {
+                continue;
+            }
+            const auto dit = ctx.disc.find(v);
+            if (dit == ctx.disc.end()) {
+                board.do_move(ed.move, false);
+                tarjan_solve_dfs(ctx, board, depth_from_root + 1);
+                board.undo_move(ed.move);
+                ctx.low[u] = std::min(ctx.low[u], ctx.low[v]);
+            } else if (ctx.on_stack.find(v) != ctx.on_stack.end()) {
+                ctx.low[u] = std::min(ctx.low[u], dit->second);
+            }
         }
     }
 
-    ctx.path_stack.pop_back();
-
-    // Tarjan GHI-safety theorem: if every cycle encountered inside `h`'s search closed at or
-    // below `my_stack_idx` (`min_cyc >= my_stack_idx`), `out` has ZERO dependency on ancestors
-    // strictly above `h` (`0 .. my_stack_idx - 1`) and is 100% exact to cache globally!
-    const int prop_cyc = (min_cyc >= my_stack_idx) ? INT_MAX : min_cyc;
-    MemoVal out{best_beval, std::move(best_pv), prop_cyc, best_cyc};
-    if (min_cyc >= my_stack_idx && (ctx.path_stack.empty() || ctx.exact_memo.size() < 400'000)) {
-        ctx.exact_memo.emplace(mk, out);
+    if (ctx.low[u] == ctx.disc[u]) {
+        std::vector<uint64_t> comp;
+        while (true) {
+            const uint64_t w = ctx.tarjan_stack.back();
+            ctx.tarjan_stack.pop_back();
+            ctx.on_stack.erase(w);
+            comp.push_back(w);
+            if (w == u) break;
+        }
+        solve_scc_component(ctx, comp);
     }
-    return out;
+}
+
+std::vector<Move> reconstruct_solved_pv(const std::unordered_map<uint64_t, WinrateBook::SolvedNodeVal>& solved,
+                                        Board& board, Move first_move, int max_depth) {
+    std::vector<Move> pv;
+    pv.reserve(64);
+    std::unordered_set<uint64_t> seen;
+    seen.reserve(128);
+    seen.insert(board.hash());
+
+    board.do_move(first_move);
+    pv.push_back(first_move);
+
+    for (int d = 1; d < max_depth; ++d) {
+        const uint64_t h = board.hash();
+        if (!seen.insert(h).second) break;
+        if (board.repetition_result() != RepetitionResult::NONE) break;
+        const auto sit = solved.find(h);
+        if (sit == solved.end() || sit->second.best_move == MOVE_NONE) break;
+        const Move next_m = sit->second.best_move;
+        if (!is_move_legal(board, next_m, board.in_check())) break;
+        board.do_move(next_m);
+        pv.push_back(next_m);
+    }
+
+    for (int i = static_cast<int>(pv.size()) - 1; i >= 0; --i) {
+        board.undo_move(pv[static_cast<size_t>(i)]);
+    }
+    return pv;
 }
 
 } // namespace
@@ -508,82 +638,116 @@ BookMinimaxResult WinrateBook::search_minimax(Board& board,
     res.hash_present    = true;
     res.node_black_eval = get_black_eval(root_hash, 0);
 
-    MoveList legal;
-    generate_legal_moves(board, legal);
-    if (legal.empty()) {
-        return res;
-    }
-
     const Color stm = board.side_to_move();
     const bool is_black = (stm == BLACK);
     const uint8_t our_rep_bit = is_black ? BOOK_REP_SENTE : BOOK_REP_GOTE;
 
-    std::vector<std::pair<Move, int>> root_children;
-    root_children.reserve(static_cast<size_t>(legal.size()));
-    for (int i = 0; i < legal.size(); ++i) {
-        const Move m = legal[i];
-        board.do_move(m, false);
-        const uint64_t ch = board.hash();
-        if (contains(ch) && (get_rep_mask(ch) & our_rep_bit) != 0) {
-            root_children.push_back({m, get_black_eval(ch, 0)});
-        }
-        board.undo_move(m);
-    }
-
-    if (root_children.empty()) {
-        // Current hash has 0 repertoire-blessed continuations for our side -> hand off to external engine!
+    const auto& root_meta = get_cached_node_meta(board, root_hash);
+    if (root_meta.is_checkmate) {
         return res;
     }
 
-    const int clamped_depth = std::clamp(max_depth, 1, 512);
-    const int clean_contempt = std::max(0, draw_contempt_cp);
-    const int draw_beval = is_black ? -clean_contempt : +clean_contempt;
+    std::vector<std::pair<Move, uint64_t>> root_children;
+    root_children.reserve(root_meta.edges.size());
+    for (const auto& ed : root_meta.edges) {
+        if ((get_rep_mask(ed.child_hash) & our_rep_bit) != 0) {
+            root_children.push_back({ed.move, ed.child_hash});
+        }
+    }
 
-    MinimaxCtx ctx(*this, stm, our_rep_bit, draw_beval, std::max(0, depth_bonus_cp));
-    ++ctx.visited_nodes; // count root
-    ctx.path_stack.push_back(root_hash);
+    if (root_children.empty()) {
+        return res;
+    }
+
+    const int clamped_depth  = std::clamp(max_depth, 1, 512);
+    const int clean_contempt = std::max(0, draw_contempt_cp);
+    const int clean_dbonus   = std::max(0, depth_bonus_cp);
+    const int draw_beval     = is_black ? -clean_contempt : +clean_contempt;
+
+    const uint64_t cfg_key = (static_cast<uint64_t>(stm) << 48)
+                           ^ (static_cast<uint64_t>(clean_contempt) << 24)
+                           ^ (static_cast<uint64_t>(clean_dbonus) << 12)
+                           ^ (static_cast<uint64_t>(clamped_depth) << 1)
+                           ^ 0xA5A5F0F012345678ULL;
+    if (solved_cfg_key_ != cfg_key) {
+        solved_cache_.clear();
+        solved_cfg_key_ = cfg_key;
+    }
+
+    SccSolverCtx ctx(*this, stm, our_rep_bit, draw_beval, clean_dbonus, clamped_depth, solved_cache_);
+    ++ctx.visited_nodes;
 
     struct RootCand {
-        Move              move;
-        int               black_eval;
-        int               stm_eval;
-        int               imm_black_eval;
-        bool              ends_in_cycle;
-        std::vector<Move> pv;
+        Move     move;
+        int      black_eval;
+        int      stm_eval;
+        int      imm_black_eval;
+        uint16_t pv_len;
+        bool     ends_in_cycle;
     };
     std::vector<RootCand> scored;
     scored.reserve(root_children.size());
 
     for (const auto& rc : root_children) {
-        const Move m = rc.first;
+        const Move     m  = rc.first;
+        const uint64_t ch = rc.second;
+        const int      imm_ev = get_black_eval(ch, 0);
+
         board.do_move(m);
-        MemoVal cv = book_minimax_rec(ctx, board, clamped_depth - 1, 1);
+        const RepetitionResult crep = board.repetition_result();
+        int      child_beval  = 0;
+        uint16_t child_pv_len = 0;
+        bool     child_cyc    = false;
+
+        if (crep == RepetitionResult::DRAW) {
+            child_beval  = draw_beval;
+            child_pv_len = 0;
+            child_cyc    = true;
+        } else if (crep == RepetitionResult::SIDE_TO_MOVE_WINS) {
+            child_beval  = (board.side_to_move() == BLACK) ? +(BOOK_RULE_MATE_EVAL - 1) : -(BOOK_RULE_MATE_EVAL - 1);
+            child_pv_len = 0;
+            child_cyc    = false;
+        } else if (crep == RepetitionResult::SIDE_TO_MOVE_LOSES) {
+            child_beval  = (board.side_to_move() == BLACK) ? -(BOOK_RULE_MATE_EVAL - 1) : +(BOOK_RULE_MATE_EVAL - 1);
+            child_pv_len = 0;
+            child_cyc    = false;
+        } else if (clamped_depth <= 1) {
+            child_beval  = imm_ev;
+            child_pv_len = 0;
+            child_cyc    = false;
+        } else {
+            if (solved_cache_.find(ch) == solved_cache_.end()) {
+                tarjan_solve_dfs(ctx, board, 1);
+            }
+            const auto sit = solved_cache_.find(ch);
+            if (sit != solved_cache_.end()) {
+                child_beval  = sit->second.black_eval;
+                child_pv_len = sit->second.pv_len;
+                child_cyc    = sit->second.pv_ends_in_cycle;
+            } else {
+                child_beval  = imm_ev;
+            }
+        }
         board.undo_move(m);
 
-        std::vector<Move> full_pv;
-        full_pv.reserve(cv.pv.size() + 1);
-        full_pv.push_back(m);
-        for (Move pm : cv.pv) full_pv.push_back(pm);
-
-        const int stm_cp = is_black ? cv.black_eval : -cv.black_eval;
+        const uint16_t full_len = static_cast<uint16_t>(std::min<int>(65534, static_cast<int>(child_pv_len) + 1));
+        const int stm_cp = is_black ? child_beval : -child_beval;
         scored.push_back(RootCand{
-            m, cv.black_eval, stm_cp, rc.second, cv.pv_ends_in_cycle, std::move(full_pv)
+            m, child_beval, stm_cp, imm_ev, full_len, child_cyc
         });
     }
-    ctx.path_stack.pop_back();
-    res.visited_nodes = ctx.visited_nodes;
 
+    res.visited_nodes = ctx.visited_nodes;
     if (scored.empty()) {
         return res;
     }
 
-    const int clean_dbonus = std::max(0, depth_bonus_cp);
     std::sort(scored.begin(), scored.end(), [&](const RootCand& a, const RootCand& b) {
-        const int ar = compute_selection_rank_beval(is_black, true, a.black_eval, a.pv.size(), a.ends_in_cycle, clean_dbonus);
-        const int br = compute_selection_rank_beval(is_black, true, b.black_eval, b.pv.size(), b.ends_in_cycle, clean_dbonus);
+        const int ar = compute_selection_rank_beval(is_black, true, a.black_eval, a.pv_len, a.ends_in_cycle, clean_dbonus);
+        const int br = compute_selection_rank_beval(is_black, true, b.black_eval, b.pv_len, b.ends_in_cycle, clean_dbonus);
         return is_better_minimax_move(is_black,
-                                      ar, a.imm_black_eval, a.pv.size(),
-                                      br, b.imm_black_eval, b.pv.size(),
+                                      ar, a.imm_black_eval, a.pv_len,
+                                      br, b.imm_black_eval, b.pv_len,
                                       true);
     });
 
@@ -612,9 +776,9 @@ BookMinimaxResult WinrateBook::search_minimax(Board& board,
     res.black_eval    = chosen.black_eval;
     res.stm_eval      = chosen.stm_eval;
     res.score_cp_stm  = chosen.stm_eval;
-    res.reached_depth = static_cast<int>(chosen.pv.size());
     res.ends_in_cycle = chosen.ends_in_cycle;
-    res.pv            = std::move(chosen.pv);
+    res.pv            = reconstruct_solved_pv(solved_cache_, board, chosen.move, clamped_depth);
+    res.reached_depth = static_cast<int>(res.pv.size());
     return res;
 }
 
