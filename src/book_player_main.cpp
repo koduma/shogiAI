@@ -94,6 +94,7 @@ int main(int argc, char** argv) {
     Zobrist::init();
 
     std::string book_file_opt             = "winrate_book.db";
+    std::string gote_book_file_opt        = "gote_book.db";
     int         book_minimax_depth        = DEFAULT_BOOK_MINIMAX_DEPTH;
     int         book_random_margin_cp     = 0;
     int         book_min_stm_eval_cp      = -600;
@@ -114,8 +115,10 @@ int main(int argc, char** argv) {
         auto next_str = [&]() -> std::string {
             return (i + 1 < argc) ? std::string(argv[++i]) : "";
         };
-        if (arg == "--book" || arg == "--db") {
+        if (arg == "--book" || arg == "--db" || arg == "--sente-book") {
             book_file_opt = next_str();
+        } else if (arg == "--gote-book" || arg == "--gote-db") {
+            gote_book_file_opt = next_str();
         } else if (arg == "--engine" || arg == "--child-engine") {
             child_engine_opt = next_str();
         } else if (arg == "--depth") {
@@ -152,9 +155,12 @@ int main(int argc, char** argv) {
     std::vector<std::pair<std::string, std::string>> custom_passthrough_opts;
 
     bool        book_dirty             = true;
+    bool        gote_book_dirty        = true;
+    bool        gote_book_loaded       = false;
     bool        child_dirty            = true;
     int         applied_child_threads  = -1;
     WinrateBook book;
+    WinrateBook gote_book;
     ExternalUsiEngine child_engine;
 
     Board board;
@@ -194,12 +200,30 @@ int main(int argc, char** argv) {
             const std::string resolved_book = resolve_sibling_or_cwd_path(book_file_opt);
             std::string b_err;
             if (book.load(resolved_book, &b_err)) {
-                std::cout << "info string [EvalBook] Loaded " << book.size()
+                std::cout << "info string [EvalBook] Loaded Sente/Default book: " << book.size()
                           << " (hash,eval) entries from " << resolved_book << "\n";
             } else {
                 book.clear();
-                std::cout << "info string [EvalBook] Book not loaded (" << b_err
+                std::cout << "info string [EvalBook] Sente/Default book not loaded (" << b_err
                           << ") -> using ChildEnginePath directly\n";
+            }
+        }
+        if (gote_book_dirty) {
+            gote_book_dirty = false;
+            gote_book_loaded = false;
+            gote_book.clear();
+            if (!gote_book_file_opt.empty()) {
+                const std::string resolved_gote = resolve_sibling_or_cwd_path(gote_book_file_opt);
+                std::string gb_err;
+                if (gote_book.load(resolved_gote, &gb_err)) {
+                    gote_book_loaded = true;
+                    std::cout << "info string [EvalBook] Loaded Gote book: " << gote_book.size()
+                              << " (hash,eval) entries from " << resolved_gote << "\n";
+                } else {
+                    gote_book.clear();
+                    std::cout << "info string [EvalBook] Gote book not loaded (" << gb_err
+                              << ") -> Gote falls back to BookFile\n";
+                }
             }
         }
 
@@ -280,6 +304,7 @@ int main(int argc, char** argv) {
             std::cout << "id name ShogiEngine_EvalBook\n";
             std::cout << "id author ShogiAI\n";
             std::cout << "option name BookFile type string default " << book_file_opt << "\n";
+            std::cout << "option name GoteBookFile type string default " << gote_book_file_opt << "\n";
             std::cout << "option name BookMinimaxDepth type spin default " << book_minimax_depth << " min 1 max 512\n";
             std::cout << "option name BookRandomMarginCp type spin default " << book_random_margin_cp << " min 0 max 100\n";
             std::cout << "option name BookMinStmEvalCp type spin default " << book_min_stm_eval_cp << " min -32000 max 1000\n";
@@ -319,9 +344,12 @@ int main(int argc, char** argv) {
                 value += tok;
             }
             const std::string lname = to_lower_str(name);
-            if (lname == "bookfile") {
+            if (lname == "bookfile" || lname == "sentebookfile") {
                 book_file_opt = value;
                 book_dirty    = true;
+            } else if (lname == "gotebookfile") {
+                gote_book_file_opt = value;
+                gote_book_dirty    = true;
             } else if (lname == "bookminimaxdepth" && !value.empty()) {
                 try { book_minimax_depth = std::clamp(std::stoi(value), 1, 512); } catch (...) {}
             } else if (lname == "bookrandommargincp" && !value.empty()) {
@@ -471,12 +499,16 @@ int main(int argc, char** argv) {
 
             // 1. If not a dedicated `go mate` problem, check whether current board hash is in the DB
             //    and run in-DB minimax search over `(hash, black_eval)`.
+            const bool use_gote_book = (board.side_to_move() == WHITE && gote_book_loaded);
+            const WinrateBook& active_book = use_gote_book ? gote_book : book;
+            const char* active_book_tag = use_gote_book ? "GOTE" : "SENTE";
+
             BookMinimaxResult bres{};
             const auto t0 = std::chrono::steady_clock::now();
             if (!is_mate_go) {
                 Board book_board = board;
                 const uint64_t seed_for_turn = (book_random_margin_cp > 0) ? game_rng_seed : 0ULL;
-                bres = book.search_minimax(
+                bres = active_book.search_minimax(
                     book_board, book_minimax_depth, book_random_margin_cp, seed_for_turn, book_draw_contempt_cp, book_depth_bonus_cp);
             }
 
@@ -512,8 +544,9 @@ int main(int argc, char** argv) {
                         std::chrono::steady_clock::now() - t0).count()));
                 const uint64_t nps = (bres.visited_nodes * 1000ULL) / static_cast<uint64_t>(elapsed);
 
-                auto emit_book_hit = [bres, elapsed, nps]() {
-                    std::cout << "info string [EvalBook HIT] move=" << move_to_usi(bres.best_move)
+                auto emit_book_hit = [bres, elapsed, nps, active_book_tag]() {
+                    std::cout << "info string [EvalBook HIT] book=" << active_book_tag
+                              << " move=" << move_to_usi(bres.best_move)
                               << " black_eval=" << format_signed_cp(bres.black_eval)
                               << " stm_eval=" << format_signed_cp(bres.stm_eval)
                               << " (node_black_eval=" << format_signed_cp(bres.node_black_eval)
