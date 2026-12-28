@@ -463,81 +463,136 @@ void solve_scc_component(SccSolverCtx& ctx, const std::vector<uint64_t>& comp) {
         return;
     }
 
-    for (uint64_t u : comp) {
+    const size_t n = comp.size();
+    std::unordered_map<uint64_t, int> comp_index;
+    comp_index.reserve(n * 2);
+    for (size_t idx = 0; idx < n; ++idx) {
+        comp_index[comp[idx]] = static_cast<int>(idx);
+    }
+
+    struct SccEdge {
+        Move     move;
+        uint64_t child_hash;
+        int      child_idx; // >= 0 if inside this SCC, -1 if external
+        int      imm_eval;
+        int      ext_beval;
+        uint16_t ext_pv_len;
+        bool     ext_cyc;
+    };
+
+    struct SccNodeInfo {
+        bool     is_black;
+        bool     is_our_turn;
+        int      self_eval;
+        uint32_t edge_begin;
+        uint32_t edge_end;
+    };
+
+    std::vector<SccNodeInfo> nodes(n);
+    std::vector<SccEdge>     flat_edges;
+    flat_edges.reserve(n * 4);
+    std::vector<WinrateBook::SolvedNodeVal> cur_vals(n);
+    std::vector<WinrateBook::SolvedNodeVal> next_vals(n);
+
+    for (size_t idx = 0; idx < n; ++idx) {
+        const uint64_t u = comp[idx];
         const auto* mp = ctx.meta_ptr[u];
         const bool is_black    = (mp->stm == BLACK);
         const bool is_our_turn = (mp->stm == ctx.us_color);
         const int rank_draw = compute_selection_rank_beval(
             is_black, is_our_turn, ctx.draw_black_eval, 0, true, ctx.depth_bonus_cp);
-        ctx.solved[u] = {ctx.draw_black_eval, rank_draw, ctx.draw_black_eval, MOVE_NONE, 0, 0, true};
+        cur_vals[idx] = {ctx.draw_black_eval, rank_draw, ctx.draw_black_eval, MOVE_NONE, 0, 0, true};
+
+        const uint32_t eb = static_cast<uint32_t>(flat_edges.size());
+        for (const auto& ed : mp->edges) {
+            if (is_our_turn && (ctx.book.get_rep_mask(ed.child_hash) & ctx.our_rep_bit) == 0) {
+                continue;
+            }
+            const int imm_eval = ctx.book.get_black_eval(ed.child_hash, 0);
+            const auto cit = comp_index.find(ed.child_hash);
+            if (cit != comp_index.end()) {
+                flat_edges.push_back(SccEdge{ed.move, ed.child_hash, cit->second, imm_eval, 0, 0, true});
+            } else {
+                const auto sit = ctx.solved.find(ed.child_hash);
+                int      ext_beval  = imm_eval;
+                uint16_t ext_pv_len = 0;
+                bool     ext_cyc    = false;
+                if (sit != ctx.solved.end()) {
+                    ext_beval  = sit->second.black_eval;
+                    ext_pv_len = sit->second.pv_len;
+                    ext_cyc    = sit->second.pv_ends_in_cycle;
+                }
+                flat_edges.push_back(SccEdge{ed.move, ed.child_hash, -1, imm_eval, ext_beval, ext_pv_len, ext_cyc});
+            }
+        }
+        const uint32_t ee = static_cast<uint32_t>(flat_edges.size());
+        nodes[idx] = {is_black, is_our_turn, ctx.book.get_black_eval(u, 0), eb, ee};
     }
 
-    const size_t max_iters = comp.size() + 8;
-    std::vector<WinrateBook::SolvedNodeVal> next_vals(comp.size());
+    // Cap iterations and avoid incrementing pv_len along internal SCC edges so cycles
+    // cannot pump pv_len infinitely (which caused O(|SCC|^2) non-convergence & false depth_bonus).
+    const size_t max_iters = std::min<size_t>(n + 8, 64);
     for (size_t iter = 0; iter < max_iters; ++iter) {
         bool changed = false;
-        for (size_t idx = 0; idx < comp.size(); ++idx) {
-            const uint64_t u = comp[idx];
-            const auto* mp = ctx.meta_ptr[u];
-            const bool is_black    = (mp->stm == BLACK);
-            const bool is_our_turn = (mp->stm == ctx.us_color);
-
+        for (size_t idx = 0; idx < n; ++idx) {
+            const auto& ni = nodes[idx];
             WinrateBook::SolvedNodeVal best{};
             bool has_best = false;
 
-            for (const auto& ed : mp->edges) {
-                if (is_our_turn && (ctx.book.get_rep_mask(ed.child_hash) & ctx.our_rep_bit) == 0) {
-                    continue;
-                }
-                const int imm_eval = ctx.book.get_black_eval(ed.child_hash, 0);
-                const auto sit = ctx.solved.find(ed.child_hash);
-                int child_beval = imm_eval;
-                uint16_t child_pv_len = 0;
-                bool child_cyc = false;
-                if (sit != ctx.solved.end()) {
-                    child_beval  = sit->second.black_eval;
-                    child_pv_len = sit->second.pv_len;
-                    child_cyc    = sit->second.pv_ends_in_cycle;
+            for (uint32_t ei = ni.edge_begin; ei < ni.edge_end; ++ei) {
+                const auto& e = flat_edges[ei];
+                int      child_beval  = e.ext_beval;
+                uint16_t child_pv_len = e.ext_pv_len;
+                bool     child_cyc    = e.ext_cyc;
+                if (e.child_idx >= 0) {
+                    const auto& cv = cur_vals[static_cast<size_t>(e.child_idx)];
+                    child_beval  = cv.black_eval;
+                    child_pv_len = cv.pv_len;
+                    child_cyc    = cv.pv_ends_in_cycle;
                 }
 
-                const size_t raw_len  = static_cast<size_t>(child_pv_len) + 1;
-                const size_t cand_len = child_cyc ? std::min<size_t>(raw_len, comp.size()) : raw_len;
+                // Do not inflate pv_len on internal SCC edges to prevent cycle-pumping.
+                const size_t cand_len = (e.child_idx >= 0)
+                    ? static_cast<size_t>(child_pv_len)
+                    : (static_cast<size_t>(child_pv_len) + 1);
                 const int cand_rank = compute_selection_rank_beval(
-                    is_black, is_our_turn, child_beval, cand_len, child_cyc, ctx.depth_bonus_cp);
+                    ni.is_black, ni.is_our_turn, child_beval, cand_len, child_cyc, ctx.depth_bonus_cp);
 
-                if (is_better_minimax_move(is_black,
-                                           cand_rank, imm_eval, cand_len,
+                if (is_better_minimax_move(ni.is_black,
+                                           cand_rank, e.imm_eval, cand_len,
                                            best.rank_beval, best.imm_eval, best.pv_len,
                                            has_best)) {
                     has_best              = true;
                     best.black_eval       = child_beval;
                     best.rank_beval       = cand_rank;
-                    best.imm_eval         = imm_eval;
-                    best.best_move        = ed.move;
-                    best.best_child_hash  = ed.child_hash;
+                    best.imm_eval         = e.imm_eval;
+                    best.best_move        = e.move;
+                    best.best_child_hash  = e.child_hash;
                     best.pv_len           = static_cast<uint16_t>(std::min<size_t>(cand_len, 65534));
                     best.pv_ends_in_cycle = child_cyc;
                 }
             }
             if (!has_best) {
-                const int self_ev = ctx.book.get_black_eval(u, 0);
-                best = {self_ev, self_ev, self_ev, MOVE_NONE, 0, 0, false};
+                best = {ni.self_eval, ni.self_eval, ni.self_eval, MOVE_NONE, 0, 0, false};
             }
             next_vals[idx] = best;
         }
-        for (size_t idx = 0; idx < comp.size(); ++idx) {
-            const uint64_t u = comp[idx];
-            const auto& prev = ctx.solved[u];
+        for (size_t idx = 0; idx < n; ++idx) {
+            const auto& prev = cur_vals[idx];
             const auto& cur  = next_vals[idx];
             if (prev.black_eval != cur.black_eval ||
+                prev.rank_beval != cur.rank_beval ||
                 prev.best_move != cur.best_move ||
-                prev.pv_ends_in_cycle != cur.pv_ends_in_cycle ||
-                (!cur.pv_ends_in_cycle && prev.pv_len != cur.pv_len)) {
-                ctx.solved[u] = cur;
+                prev.pv_ends_in_cycle != cur.pv_ends_in_cycle) {
+                cur_vals[idx] = cur;
                 changed = true;
             }
         }
         if (!changed) break;
+    }
+
+    for (size_t idx = 0; idx < n; ++idx) {
+        ctx.solved[comp[idx]] = cur_vals[idx];
     }
 }
 
