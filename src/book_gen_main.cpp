@@ -139,6 +139,9 @@ struct GenConfig {
     int         streak_extend_plies   = 28;          // max 12.8M-node plies mined per loss/draw chunk
     int         max_streak_evals      = 1500;        // hard compute cap on 12.8M-node searches (0 = unlimited)
     int         max_streak_trials     = 0;           // hard cap on sparring trials (0 = auto)
+    int         near_miss_cp          = 100;         // mine winning games if post-book eval dips <= -near_miss_cp (0 = off)
+    int         near_miss_window      = 16;          // plies after book exit monitored for near-miss dips
+    double      opp_strength_mult     = 2.0;         // sparring opponent time/node multiplier (>1.0 = stronger opponent)
 
     // Worker / thread & persistence controls
     int         workers              = 0;
@@ -1584,6 +1587,8 @@ int run_streak_book_mode(
               << ", extend_plies_per_loss=" << mcfg.extend_plies
               << ", hard_max_book_ply=" << mcfg.hard_max_book_ply
               << ", cutoff=+-" << cfg.eval_threshold_cp << " cp\n"
+              << "  sparring_pressure : opp_strength=" << std::fixed << std::setprecision(2) << cfg.opp_strength_mult << "x"
+              << ", near_miss=" << (cfg.near_miss_cp > 0 ? ("<=-" + std::to_string(cfg.near_miss_cp) + "cp within " + std::to_string(cfg.near_miss_window) + " plies") : "off") << "\n"
               << "  compute_guardrails: max_streak_evals="
               << (cfg.max_streak_evals > 0 ? std::to_string(cfg.max_streak_evals) : "unlimited")
               << ", max_trials=" << eff_max_trials << "\n";
@@ -1611,9 +1616,12 @@ int run_streak_book_mode(
     const int jitter_pct = std::clamp(cfg.match_jitter_pct, 0, 50);
 
     int applied_us_slow_mover = 100;
+    const double opp_mult = std::clamp(cfg.opp_strength_mult, 0.5, 10.0);
     auto build_sparring_go = [&](bool is_us_turn, int cur_ply, const int rem_clock_ms[2], Color stm, int& out_wd_ms) -> std::string {
         if (cfg.use_byoyomi_clock_sim) {
-            int byo = eff_byo_ms;
+            int byo = is_us_turn
+                ? eff_byo_ms
+                : std::max(50, static_cast<int>(std::llround(static_cast<double>(eff_byo_ms) * opp_mult)));
             if (!is_us_turn && jitter_pct > 0) {
                 const int jlim = std::min(15, jitter_pct);
                 std::uniform_int_distribution<int> jdist(-jlim, +jlim);
@@ -1635,14 +1643,20 @@ int run_streak_book_mode(
             return oss.str();
         }
         if (cfg.match_byoyomi_ms > 0) {
-            out_wd_ms = std::max(15000, cfg.match_byoyomi_ms * 10 + 15000);
-            return "go byoyomi " + std::to_string(cfg.match_byoyomi_ms);
+            const int byo = is_us_turn
+                ? cfg.match_byoyomi_ms
+                : std::max(50, static_cast<int>(std::llround(static_cast<double>(cfg.match_byoyomi_ms) * opp_mult)));
+            out_wd_ms = std::max(15000, byo * 10 + 15000);
+            return "go byoyomi " + std::to_string(byo);
         }
         uint64_t n = std::max<uint64_t>(100ULL, cfg.match_nodes);
-        if (!is_us_turn && jitter_pct > 0) {
-            std::uniform_int_distribution<int> jdist(-jitter_pct, +jitter_pct);
-            const int pct = jdist(rng);
-            n = std::max<uint64_t>(100ULL, (n * static_cast<uint64_t>(100 + pct)) / 100ULL);
+        if (!is_us_turn) {
+            n = std::max<uint64_t>(100ULL, static_cast<uint64_t>(std::llround(static_cast<double>(n) * opp_mult)));
+            if (jitter_pct > 0) {
+                std::uniform_int_distribution<int> jdist(-jitter_pct, +jitter_pct);
+                const int pct = jdist(rng);
+                n = std::max<uint64_t>(100ULL, (n * static_cast<uint64_t>(100 + pct)) / 100ULL);
+            }
         }
         out_wd_ms = watchdog_ms_for_nodes(n);
         return "go nodes " + std::to_string(n);
@@ -1693,12 +1707,17 @@ int run_streak_book_mode(
         game_hist.reserve(static_cast<size_t>(cfg.match_max_ply));
 
         int  rem_clock_ms[2]   = {eff_main_ms, eff_main_ms}; // Japanese main bank (0 Fischer increment!)
-        bool left_book         = false;
-        int  book_exit_ply     = 0;
-        int  book_moves_played = 0;
-        int  last_book_stm_cp  = 0;
-        int  consec_adj_win    = 0;
-        int  consec_adj_loss   = 0;
+        if (cfg.use_byoyomi_clock_sim && opp_mult > 1.0) {
+            rem_clock_ms[~us_color] = static_cast<int>(std::llround(static_cast<double>(eff_main_ms) * opp_mult));
+        }
+        bool left_book             = false;
+        int  book_exit_ply         = 0;
+        int  book_moves_played     = 0;
+        int  last_book_stm_cp      = 0;
+        int  worst_post_book_us_cp = +BOOK_MATE_EVAL;
+        int  worst_post_book_ply   = -1;
+        int  consec_adj_win        = 0;
+        int  consec_adj_loss       = 0;
         uint64_t opp_line_sig  = 0xCBF29CE484222325ULL ^ (us_color == WHITE ? 1ULL : 0ULL);
         std::string end_reason = "max-ply";
         StreakGameOutcome outcome = StreakGameOutcome::DRAW;
@@ -1788,6 +1807,10 @@ int run_streak_book_mode(
                     break;
                 }
                 const int us_cp = usi_result_to_stm_cp(r);
+                if (left_book && (ply - book_exit_ply) <= cfg.near_miss_window && us_cp < worst_post_book_us_cp) {
+                    worst_post_book_us_cp = us_cp;
+                    worst_post_book_ply   = ply;
+                }
                 if (cfg.adjudicate_cp > 0) {
                     if (us_cp >= cfg.adjudicate_cp)       { ++consec_adj_win;  consec_adj_loss = 0; }
                     else if (us_cp <= -cfg.adjudicate_cp) { ++consec_adj_loss; consec_adj_win  = 0; }
@@ -1825,6 +1848,10 @@ int run_streak_book_mode(
                 }
                 const int opp_cp = usi_result_to_stm_cp(r);
                 const int us_cp  = -opp_cp;
+                if (left_book && (ply - book_exit_ply) <= cfg.near_miss_window && us_cp < worst_post_book_us_cp) {
+                    worst_post_book_us_cp = us_cp;
+                    worst_post_book_ply   = ply;
+                }
                 if (left_book && cfg.adjudicate_cp > 0) {
                     if (us_cp >= cfg.adjudicate_cp)       { ++consec_adj_win;  consec_adj_loss = 0; }
                     else if (us_cp <= -cfg.adjudicate_cp) { ++consec_adj_loss; consec_adj_win  = 0; }
@@ -1860,6 +1887,12 @@ int run_streak_book_mode(
         int& side_streak   = (us_color == BLACK) ? sente_streak : gote_streak;
         int& side_best     = (us_color == BLACK) ? best_sente_streak : best_gote_streak;
 
+        const bool is_near_miss_win =
+            (outcome == StreakGameOutcome::US_WIN &&
+             cfg.near_miss_cp > 0 &&
+             left_book &&
+             worst_post_book_us_cp <= -cfg.near_miss_cp);
+
         if (outcome == StreakGameOutcome::US_WIN) {
             ++total_wins;
             if (us_color == BLACK) ++sente_wins; else ++gote_wins;
@@ -1875,7 +1908,12 @@ int run_streak_book_mode(
                       << ", book_eval=" << format_signed_cp(last_book_stm_cp) << " cp"
                       << ", " << std::fixed << std::setprecision(1) << trial_sec << " s)"
                       << " [W-D-L=" << total_wins << "-" << total_draws << "-" << total_losses
-                      << ", DB=" << book.size() << "]\n";
+                      << ", DB=" << book.size() << "]";
+            if (is_near_miss_win) {
+                std::cout << " [NEAR-MISS worst=" << format_signed_cp(worst_post_book_us_cp)
+                          << "cp@ply" << worst_post_book_ply << " -> MINING]";
+            }
+            std::cout << "\n";
             std::cout.flush();
 
             if (side_streak >= cfg.target_streak) {
@@ -1895,37 +1933,39 @@ int run_streak_book_mode(
                     break;
                 }
             }
-            continue;
-        }
-
-        // Loss or Draw -> counterexample found! Reset ONLY this side's streak and mine ONLY this deviation!
-        if (outcome == StreakGameOutcome::DRAW) {
-            ++total_draws;
-            if (us_color == BLACK) ++sente_draws; else ++gote_draws;
+            if (!is_near_miss_win) {
+                continue;
+            }
         } else {
-            ++total_losses;
-            if (us_color == BLACK) ++sente_losses; else ++gote_losses;
-        }
-        side_streak = 0;
+            // Loss or Draw -> counterexample found! Reset ONLY this side's streak and mine ONLY this deviation!
+            if (outcome == StreakGameOutcome::DRAW) {
+                ++total_draws;
+                if (us_color == BLACK) ++sente_draws; else ++gote_draws;
+            } else {
+                ++total_losses;
+                if (us_color == BLACK) ++sente_losses; else ++gote_losses;
+            }
+            side_streak = 0;
 
-        if (!left_book) {
-            book_exit_ply = static_cast<int>(game_hist.size());
-        }
-        const std::string dev_move_str =
-            (book_exit_ply > 0 && book_exit_ply <= static_cast<int>(game_hist.size()))
-                ? move_to_usi(game_hist[static_cast<size_t>(book_exit_ply - 1)])
-                : "startpos";
+            if (!left_book) {
+                book_exit_ply = static_cast<int>(game_hist.size());
+            }
+            const std::string dev_move_str =
+                (book_exit_ply > 0 && book_exit_ply <= static_cast<int>(game_hist.size()))
+                    ? move_to_usi(game_hist[static_cast<size_t>(book_exit_ply - 1)])
+                    : "startpos";
 
-        std::cout << "\n  [StreakGen #" << std::setw(3) << trial
-                  << " | " << us_tag
-                  << " | Streak RESET -> 0/" << cfg.target_streak << "] "
-                  << (outcome == StreakGameOutcome::DRAW ? "DRAW" : "LOSS")
-                  << " (" << end_reason
-                  << ", exit_ply=" << book_exit_ply
-                  << " after " << dev_move_str
-                  << ", total_plies=" << game_hist.size()
-                  << ", " << std::fixed << std::setprecision(1) << trial_sec << " s)\n";
-        std::cout.flush();
+            std::cout << "\n  [StreakGen #" << std::setw(3) << trial
+                      << " | " << us_tag
+                      << " | Streak RESET -> 0/" << cfg.target_streak << "] "
+                      << (outcome == StreakGameOutcome::DRAW ? "DRAW" : "LOSS")
+                      << " (" << end_reason
+                      << ", exit_ply=" << book_exit_ply
+                      << " after " << dev_move_str
+                      << ", total_plies=" << game_hist.size()
+                      << ", " << std::fixed << std::setprecision(1) << trial_sec << " s)\n";
+            std::cout.flush();
+        }
 
         if (remaining_deep_budget() == 0u) {
             std::cout << "  [StreakGen Budget] Reached max_streak_evals=" << cfg.max_streak_evals
@@ -1936,8 +1976,9 @@ int run_streak_book_mode(
 
         const size_t db_before_mine    = book.size();
         const size_t evals_before_mine = sess.pv_sess.eval_calls;
+        const StreakGameOutcome mine_outcome = is_near_miss_win ? StreakGameOutcome::US_LOSS : outcome;
         StreakMineReport mrep = book.mine_counterexample_line(
-            sess, mcfg, us_color, game_hist, book_exit_ply, outcome,
+            sess, mcfg, us_color, game_hist, book_exit_ply, mine_outcome,
             remaining_deep_budget(), deep_eval_fn, on_record_fn, step_log_fn);
 
         std::vector<Move> rhist;
@@ -2034,6 +2075,9 @@ void print_usage(const char* prog) {
         << "  --max-streak-evals <N>  Hard cap on 12.8M-node searches in --target-streak mode (default: 1500; 0 = unlimited)\n"
         << "  --max-trials <N>        Hard cap on sparring games in --target-streak mode (default: max(500, 5*N))\n"
         << "  --adjudicate-cp <cp>    4-ply mutual out-of-book sparring adjudication cp (default: 1200; 0 = disabled)\n"
+        << "  --near-miss-cp <cp>     Mine winning games if post-book eval dips <= -cp (default: 100; 0 = disabled)\n"
+        << "  --near-miss-window <N>  Plies after book exit monitored for near-miss dips (default: 16)\n"
+        << "  --opp-strength <mult>   Sparring opponent time/node multiplier (default: 2.0; 1.0 = equal)\n"
         << "  --fix-holes             Targeted Minimax PV Hole-Fixer mode (aliases: --verify-pv, --repair-pv):\n"
         << "                          re-verifies suspicious 0-cp leaves, breaks avoidable repetition cycles, and\n"
         << "                          plugs missing opponent PV1 replies along active minimax main lines\n"
@@ -2124,6 +2168,9 @@ int main(int argc, char** argv) {
         else if (arg == "--extend-plies")                           cfg.streak_extend_plies = std::clamp(std::stoi(next_str()), 4, 200);
         else if (arg == "--max-streak-evals")                       cfg.max_streak_evals = std::max(0, std::stoi(next_str()));
         else if (arg == "--max-trials")                             cfg.max_streak_trials = std::max(0, std::stoi(next_str()));
+        else if (arg == "--near-miss-cp")                           cfg.near_miss_cp = std::max(0, std::stoi(next_str()));
+        else if (arg == "--near-miss-window")                       cfg.near_miss_window = std::clamp(std::stoi(next_str()), 1, 100);
+        else if (arg == "--opp-strength")                           cfg.opp_strength_mult = std::clamp(std::stod(next_str()), 0.5, 10.0);
         else if (arg == "--fix-holes" || arg == "--verify-pv" ||
                  arg == "--repair-pv" || arg == "--plug-holes")     cfg.fix_holes = true;
         else if (arg == "--repair-zeros" || arg == "--fix-zeros")   { cfg.fix_holes = true; cfg.repair_zeros = true; }
