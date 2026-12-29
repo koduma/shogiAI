@@ -40,7 +40,11 @@ g++ -std=c++17 -O3 -mavx2 -mfma -mbmi2 -mpopcnt -Wall -Wextra src\diversity_benc
 同じフォルダに `winrate_book_gen.exe`・`shogi_engine.exe`（＋`eval/nn.bin`, `eval/progress.bin`）を置いて次の1行を実行するだけです。
 
 ```bat
-winrate_book_gen.exe --book winrate_book.db --engine shogi_engine.exe --auto-99 --max-streak-evals 0 --target-streak 100000 --max-trials 1000000
+先手番定跡
+winrate_book_gen.exe --book winrate_book.db --engine shogi_engine.exe --auto-99 --side sente --opp-strength 2.5 --near-miss-cp 80 --max-streak-evals 0 --target-streak 100000 --max-trials 1000000
+
+後手番定跡
+winrate_book_gen.exe --book gote_book.db --engine shogi_engine.exe --auto-99 --side gote --max-streak-evals 0 --target-streak 100000 --max-trials 1000000
 ```
 
 * 先手・後手の連勝カウンタを独立管理し、片方が50連勝を達成してロックされると自動的に残り片方の弱点補強へ100%集中します（既存の `winrate_book.db` を引き継ぐ場合は `--reset` を外すだけ）。
